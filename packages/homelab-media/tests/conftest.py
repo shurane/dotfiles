@@ -5,11 +5,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from homelab_media.clients.qbittorrent import QBittorrentClient
+from homelab_media.clients.tmdb import TmdbClient, TmdbMatch
 from homelab_media.config import MediaConfig
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from homelab_media.models import MediaKind, TorrentItem
 
 
 def make_test_config(tmp_path: Path) -> MediaConfig:
@@ -37,3 +41,45 @@ def media_config(tmp_path: Path) -> MediaConfig:
 def make_video() -> Callable[..., Path]:
     """Fixture returning the `make_sparse_video(path, size=...)` helper."""
     return make_sparse_video
+
+
+class FakeQBittorrentClient(QBittorrentClient):
+    """Typed in-memory fake for QBittorrentClient checked statically by `ty`."""
+
+    def __init__(
+        self,
+        *,
+        online: bool = True,
+        torrents: list[TorrentItem] | None = None,
+        completed_files: dict[str, tuple[set[str], int]] | None = None,
+    ) -> None:
+        super().__init__("http://qb.test")
+        self.online = online
+        self.torrents = torrents if torrents is not None else []
+        self.completed_files = completed_files if completed_files is not None else {}
+
+    def fetch_torrents(self) -> tuple[bool, list[TorrentItem]]:
+        return self.online, list(self.torrents)
+
+    def fetch_completed_files(self, torrent_hash: str) -> tuple[set[str], int]:
+        return self.completed_files.get(torrent_hash, (set(), 0))
+
+
+class FakeTmdbClient(TmdbClient):
+    """Typed in-memory fake for TmdbClient checked statically by `ty`."""
+
+    def __init__(
+        self,
+        resolver: Callable[[MediaKind, str], tuple[TmdbMatch | None, list[TmdbMatch]]] | None = None,
+    ) -> None:
+        super().__init__(api_key="test")
+        self._resolver = resolver
+
+    @property
+    def is_configured(self) -> bool:
+        return True
+
+    def resolve(self, kind: MediaKind, query: str) -> tuple[TmdbMatch | None, list[TmdbMatch]]:
+        if self._resolver is not None:
+            return self._resolver(kind, query)
+        return None, []
