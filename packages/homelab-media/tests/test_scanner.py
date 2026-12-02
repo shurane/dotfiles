@@ -352,3 +352,49 @@ def test_end_to_end_realistic_library_sync_and_render(tmp_path: Path) -> None:
     assert report2.ready_to_sync == []
     assert report2.already_synced_count == 19
     assert len(report2.conflicts) == 1
+
+
+def test_incremental_in_progress_torrent_sync(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    show = cfg.torrents_tv_dir / "Incremental.Show.2026"
+    for ep in range(1, 10):
+        _make_dummy_video(show / f"Incremental.Show.2026.S01E{ep:02d}.mkv")
+
+    completed_eps: set[int] = set()
+    torrent_progress = 0.0
+    torrent_state = "downloading"
+
+    mock_qb = MagicMock()
+    mock_qb.fetch_torrents.side_effect = lambda: (
+        True,
+        [TorrentItem(hash="inc", name="Incremental.Show.2026", progress=torrent_progress, state=torrent_state)],
+    )
+    mock_qb.fetch_completed_files.side_effect = lambda _h: {
+        f"Incremental.Show.2026/Incremental.Show.2026.S01E{ep:02d}.mkv" for ep in completed_eps
+    }
+
+    # Initial: 0/9 complete -> all 9 protected
+    r0 = scan_media_gaps(cfg, qb_client=mock_qb, use_qbittorrent=True)
+    assert r0.ready_to_sync == []
+    assert len(r0.in_progress) == 1
+
+    # Incremental batches: +1, +2, +3, +2, +1 = 9 episodes
+    batches = [(1,), (2, 3), (4, 5, 6), (7, 8), (9,)]
+    synced_so_far = 0
+    for batch in batches:
+        completed_eps.update(batch)
+        torrent_progress = len(completed_eps) / 9.0
+        if len(completed_eps) == 9:
+            torrent_state = "stalledUP"
+        rep = scan_media_gaps(cfg, qb_client=mock_qb, use_qbittorrent=True)
+        assert len(rep.ready_to_sync) == len(batch)
+        assert rep.already_synced_count == synced_so_far
+        summary = execute_sync(rep.ready_to_sync, cfg, dry_run=False)
+        assert summary.linked_count == len(batch)
+        synced_so_far += len(batch)
+
+    # Final run: torrent 100% complete, all 9 already synced
+    final = scan_media_gaps(cfg, qb_client=mock_qb, use_qbittorrent=True)
+    assert final.ready_to_sync == []
+    assert final.in_progress == []
+    assert final.already_synced_count == 9
