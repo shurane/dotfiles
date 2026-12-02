@@ -179,3 +179,17 @@ class TmdbClient:
         with self._lock:
             self._season_counts_cache[tmdb_id] = counts
         return counts
+
+    def get_season_episodes(self, tmdb_id: int, season_num: int) -> dict[int, dict[str, Any]]:
+        """Fetch {episode_number: episode_dict} for a TMDB TV season."""
+        if not self.is_configured or not tmdb_id:
+            return {}
+        params = {"api_key": self.api_key} if not self.read_token and self.api_key else {}
+        try:
+            with self._lock:
+                client = self._get_client()
+            resp = client.get(f"/tv/{tmdb_id}/season/{season_num}", params=params)
+            resp.raise_for_status()
+            return {int(e["episode_number"]): e for e in (resp.json().get("episodes") or [])}
+        except (httpx.HTTPError, ValueError):
+            return {}

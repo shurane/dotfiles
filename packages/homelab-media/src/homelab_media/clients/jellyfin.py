@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Any
+import re
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from homelab_core.services import make_jellyfin_auth_headers
 
 from homelab_media.clients import DEFAULT_HTTP_TIMEOUT
 
+if TYPE_CHECKING:
+    from homelab_media.clients.tmdb import TmdbClient
+
 _APPLY_TIMEOUT = httpx.Timeout(30.0, connect=2.0)
+_RAW_EP_NAME_RE = re.compile(r"^S\d+E\d+$", re.IGNORECASE)
 
 
 class JellyfinClient:
@@ -171,9 +176,67 @@ class JellyfinClient:
                     continue
         return probed
 
-    def reconcile_library(self) -> tuple[list[str], int]:
+    @staticmethod
+    def _fill_episodes_from_tmdb(
+        client: httpx.Client,
+        series_items: list[dict[str, Any]],
+        episodes: list[dict[str, Any]],
+        tmdb_client: TmdbClient,
+    ) -> list[str]:
+        """Populate raw `S01E03` episodes' Name, Overview, and still directly from TMDB."""
+        tmdb_by_series = {
+            str(s["Id"]): int(s["ProviderIds"]["Tmdb"])
+            for s in series_items
+            if s.get("Type") == "Series" and (s.get("ProviderIds") or {}).get("Tmdb")
+        }
+        needs_fill = [
+            ep
+            for ep in episodes
+            if ep.get("Type") == "Episode"
+            and ep.get("SeriesId") in tmdb_by_series
+            and _RAW_EP_NAME_RE.match(str(ep.get("Name") or ""))
+            and isinstance(ep.get("ParentIndexNumber"), int)
+            and isinstance(ep.get("IndexNumber"), int)
+        ]
+        if not needs_fill:
+            return []
+
+        try:
+            uid = client.get("/Users").json()[0]["Id"]
+        except (httpx.HTTPError, ValueError, IndexError, KeyError):
+            return []
+
+        season_cache: dict[tuple[int, int], dict[int, dict[str, Any]]] = {}
+        filled_shows: set[str] = set()
+        for ep in needs_fill:
+            tmdb_id = tmdb_by_series[str(ep["SeriesId"])]
+            season_num = int(ep["ParentIndexNumber"])
+            ep_num = int(ep["IndexNumber"])
+            if (tmdb_id, season_num) not in season_cache:
+                season_cache[(tmdb_id, season_num)] = tmdb_client.get_season_episodes(tmdb_id, season_num)
+
+            te = season_cache[(tmdb_id, season_num)].get(ep_num)
+            if not te:
+                continue
+            try:
+                dto = client.get(f"/Users/{uid}/Items/{ep['Id']}").json()
+                dto["Name"] = te["name"]
+                dto["Overview"] = te.get("overview") or ""
+                client.post(f"/Items/{ep['Id']}", json=dto).raise_for_status()
+                if still := te.get("still_path"):
+                    client.post(
+                        f"/Items/{ep['Id']}/RemoteImages/Download",
+                        params={"Type": "Primary", "ImageUrl": f"https://image.tmdb.org/t/p/original{still}"},
+                    )
+                filled_shows.add(str(ep.get("SeriesName") or ep["SeriesId"]))
+            except (httpx.HTTPError, ValueError):
+                continue
+        return sorted(filled_shows)
+
+    def reconcile_library(self, *, tmdb_client: TmdbClient | None = None) -> tuple[list[str], int]:
         """Reconcile unmatched items, missing posters, incomplete series, and unprobed media.
 
+        When `tmdb_client` is provided, also fills raw `SxxEyy` episode metadata from TMDB.
         Returns (updated_names, probed_count).
         """
         if not self.api_key:
@@ -212,6 +275,8 @@ class JellyfinClient:
                 media_items = []
 
             updated.extend(self._refresh_incomplete_series(client, media_items))
+            if tmdb_client is not None and tmdb_client.is_configured:
+                updated.extend(self._fill_episodes_from_tmdb(client, top_items, media_items, tmdb_client))
             probed = self._probe_missing_media_info(client, media_items)
 
         return updated, probed

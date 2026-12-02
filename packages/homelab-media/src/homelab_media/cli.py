@@ -10,6 +10,7 @@ import typer
 from rich.console import Console
 
 from homelab_media.clients.jellyfin import JellyfinClient
+from homelab_media.clients.tmdb import TmdbClient
 from homelab_media.config import MediaConfig, is_local_target, load_config
 from homelab_media.executor import execute_sync
 from homelab_media.inventory import build_inventory_db, render_inventory_summary, run_sql_query
@@ -131,6 +132,11 @@ def sync(
         "--resolve",
         help="Resolve flagged review item (e.g. rev-001=opt-1).",
     ),
+    tmdb_fill: bool = typer.Option(
+        False,
+        "--tmdb-fill",
+        help="Fill raw SxxEyy episode titles/overviews directly from TMDB when Jellyfin misses them.",
+    ),
 ) -> None:
     """Hardlink ready media gaps into /mnt/mango/media and refresh Jellyfin."""
     config = load_config()
@@ -150,7 +156,12 @@ def sync(
         style = "green" if ok else "yellow"
         console.print(f"[{style}]{msg}[/{style}]")
         if ok:
-            updated, probed = jf.reconcile_library()
+            tmdb = TmdbClient(api_key=config.tmdb_api_key, read_token=config.tmdb_read_token) if tmdb_fill else None
+            try:
+                updated, probed = jf.reconcile_library(tmdb_client=tmdb)
+            finally:
+                if tmdb is not None:
+                    tmdb.close()
             if updated:
                 console.print(f"[green]Reconciled {len(updated)} item(s): {', '.join(updated)}[/green]")
             if probed:
@@ -161,7 +172,13 @@ def sync(
 
 
 @app.command()
-def refresh() -> None:
+def refresh(
+    tmdb_fill: bool = typer.Option(
+        False,
+        "--tmdb-fill",
+        help="Fill raw SxxEyy episode titles/overviews directly from TMDB when Jellyfin misses them.",
+    ),
+) -> None:
     """Trigger a Jellyfin library refresh and identify any unmatched series/movies."""
     config = load_config()
     jf = JellyfinClient(config.jellyfin_url, config.jellyfin_api_key)
@@ -170,7 +187,12 @@ def refresh() -> None:
     console.print(f"[{style}]{msg}[/{style}]")
     if not ok:
         raise typer.Exit(code=1)
-    updated, probed = jf.reconcile_library()
+    tmdb = TmdbClient(api_key=config.tmdb_api_key, read_token=config.tmdb_read_token) if tmdb_fill else None
+    try:
+        updated, probed = jf.reconcile_library(tmdb_client=tmdb)
+    finally:
+        if tmdb is not None:
+            tmdb.close()
     if updated:
         console.print(f"[green]Reconciled {len(updated)} item(s): {', '.join(updated)}[/green]")
     if probed:
