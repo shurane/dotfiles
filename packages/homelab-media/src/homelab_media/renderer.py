@@ -238,9 +238,12 @@ def render_gap_report(
     if report.in_progress:
         print_section_header(out, "In-Progress Torrents (Protected)", style="bold yellow")
         for item in report.in_progress:
+            files_part = (
+                f" / [white]{item.completed_files}/{item.total_files} files[/white]" if item.total_files else ""
+            )
             out.print(
-                f"[yellow]{escape(item.name)}[/yellow] / [cyan]{item.progress * 100:.1f}%[/cyan] "
-                f"/ [white]{escape(item.state)}[/white] / [dim]{format_bytes(item.size)}[/dim]",
+                f"[yellow]{escape(item.name)}[/yellow] / [cyan]{item.progress * 100:.1f}%[/cyan]"
+                f"{files_part} / [white]{escape(item.state)}[/white] / [dim]{format_bytes(item.size)}[/dim]",
                 soft_wrap=True,
                 highlight=False,
             )

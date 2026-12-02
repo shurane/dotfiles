@@ -144,7 +144,7 @@ def test_qbittorrent_fetch_completed_files(monkeypatch) -> None:
         lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
     )
     qb = QBittorrentClient("https://qb.local", "ehtesh", "secret")
-    assert qb.fetch_completed_files("abc123") == {"Show/E01.mkv"}
+    assert qb.fetch_completed_files("abc123") == ({"Show/E01.mkv"}, 2)
 
 
 def test_jellyfin_client_missing_key_and_success(monkeypatch) -> None:

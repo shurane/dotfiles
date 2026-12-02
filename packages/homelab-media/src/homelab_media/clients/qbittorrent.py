@@ -63,10 +63,10 @@ class QBittorrentClient:
             for item in raw_items
         ]
 
-    def fetch_completed_files(self, torrent_hash: str) -> set[str]:
-        """Return relative file paths (as reported by qBittorrent) that have progress == 1.0."""
+    def fetch_completed_files(self, torrent_hash: str) -> tuple[set[str], int]:
+        """Return (completed_relative_paths, total_file_count) for a torrent."""
         if not torrent_hash:
-            return set()
+            return set(), 0
         try:
             with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
                 if self.username and self.password:
@@ -75,15 +75,16 @@ class QBittorrentClient:
                         data={"username": self.username, "password": self.password},
                     )
                     if not login_resp.is_success or login_resp.text.strip() == "Fails.":
-                        return set()
+                        return set(), 0
                 resp = client.get("/api/v2/torrents/files", params={"hash": torrent_hash})
                 resp.raise_for_status()
                 raw_files: list[dict[str, Any]] = resp.json()
         except (httpx.HTTPError, ValueError):
-            return set()
+            return set(), 0
 
-        return {
+        completed = {
             str(f.get("name", ""))
             for f in raw_files
             if float(f.get("progress", 0.0)) >= 1.0 and f.get("name")
         }
+        return completed, len(raw_files)

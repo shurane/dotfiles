@@ -64,6 +64,8 @@ class TorrentItem(BaseModel):
     eta: int = 0
     size: int = 0
     content_path: Path = Path()
+    completed_files: int = 0
+    total_files: int = 0
 
 
 class SyncAction(BaseModel):

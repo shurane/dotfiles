@@ -253,9 +253,14 @@ def _index_qbittorrent(
             report.in_progress.append(t)
             completed: set[str] = set()
             if qb_client is not None and t.hash:
-                raw_completed = qb_client.fetch_completed_files(t.hash)
-                if isinstance(raw_completed, set):
-                    completed = raw_completed
+                raw = qb_client.fetch_completed_files(t.hash)
+                if isinstance(raw, tuple) and len(raw) == 2 and isinstance(raw[0], set):
+                    completed, total = raw
+                    t.completed_files = len(completed)
+                    t.total_files = total
+                elif isinstance(raw, set):
+                    completed = raw
+                    t.completed_files = len(completed)
             for key in keys:
                 in_progress_completed[key] = completed
     return torrent_by_key, in_progress_completed
