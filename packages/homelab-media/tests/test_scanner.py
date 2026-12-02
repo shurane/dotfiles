@@ -9,7 +9,8 @@ from unittest.mock import MagicMock
 
 from conftest import make_sparse_video as _make_dummy_video
 from conftest import make_test_config as _make_config
-from homelab_media.clients.tmdb import TmdbMatch
+from homelab_media.clients.qbittorrent import QBittorrentClient
+from homelab_media.clients.tmdb import TmdbClient, TmdbMatch
 from homelab_media.executor import execute_sync
 from homelab_media.models import ActionType, TorrentItem
 from homelab_media.renderer import render_gap_report
@@ -56,7 +57,7 @@ def test_in_progress_torrents_protected(tmp_path: Path) -> None:
     _make_dummy_video(cfg.torrents_tv_dir / "Journal.with.Witch.2026" / "Ep01.mkv")
     _make_dummy_video(cfg.torrents_movies_dir / "The.Lego.Movie.2014.mkv")
 
-    mock_qb = MagicMock()
+    mock_qb = MagicMock(spec=QBittorrentClient)
     mock_qb.fetch_torrents.return_value = (
         True,
         [
@@ -87,7 +88,7 @@ def test_offline_qbittorrent_fallback_and_untracked_items(tmp_path: Path) -> Non
     cfg = _make_config(tmp_path)
     _make_dummy_video(cfg.torrents_movies_dir / "Ponyo.2008.1080p.mkv")
 
-    mock_qb = MagicMock()
+    mock_qb = MagicMock(spec=QBittorrentClient)
     mock_qb.fetch_torrents.return_value = (False, [])
 
     report = scan_media_gaps(cfg, qb_client=mock_qb, use_qbittorrent=True)
@@ -156,7 +157,7 @@ def test_tmdb_resolves_missing_year_show(tmp_path: Path) -> None:
     src = cfg.torrents_tv_dir / "[SubsPlease] Kore Kaite Shine (01-12)" / "[SubsPlease] Kore Kaite Shine - 01.mkv"
     _make_dummy_video(src)
 
-    mock_tmdb = MagicMock()
+    mock_tmdb = MagicMock(spec=TmdbClient)
     mock_tmdb.is_configured = True
     mock_tmdb.resolve.return_value = (
         TmdbMatch(tmdb_id=99999, title="Kore Kaite Shine", original_title="これ描いて死ね", year=2026),
@@ -178,7 +179,7 @@ def test_tmdb_ambiguous_populates_review_candidates(tmp_path: Path) -> None:
     src = cfg.torrents_movies_dir / "Dune.1080p.mkv"
     _make_dummy_video(src)
 
-    mock_tmdb = MagicMock()
+    mock_tmdb = MagicMock(spec=TmdbClient)
     mock_tmdb.is_configured = True
     mock_tmdb.resolve.return_value = (
         None,
@@ -267,7 +268,7 @@ def test_end_to_end_realistic_library_sync_and_render(tmp_path: Path) -> None:
     # 8. Ambiguous missing-year movie -> Flagged for Review
     _make_dummy_video(cfg.torrents_movies_dir / "Movie.Ambiguous.1080p.mkv")
 
-    mock_qb = MagicMock()
+    mock_qb = MagicMock(spec=QBittorrentClient)
     mock_qb.fetch_torrents.return_value = (
         True,
         [
@@ -292,7 +293,7 @@ def test_end_to_end_realistic_library_sync_and_render(tmp_path: Path) -> None:
             ],
         )
 
-    mock_tmdb = MagicMock()
+    mock_tmdb = MagicMock(spec=TmdbClient)
     mock_tmdb.is_configured = True
     mock_tmdb.resolve.side_effect = _tmdb_side_effect
 
@@ -364,14 +365,15 @@ def test_incremental_in_progress_torrent_sync(tmp_path: Path) -> None:
     torrent_progress = 0.0
     torrent_state = "downloading"
 
-    mock_qb = MagicMock()
+    mock_qb = MagicMock(spec=QBittorrentClient)
     mock_qb.fetch_torrents.side_effect = lambda: (
         True,
         [TorrentItem(hash="inc", name="Incremental.Show.2026", progress=torrent_progress, state=torrent_state)],
     )
-    mock_qb.fetch_completed_files.side_effect = lambda _h: {
-        f"Incremental.Show.2026/Incremental.Show.2026.S01E{ep:02d}.mkv" for ep in completed_eps
-    }
+    mock_qb.fetch_completed_files.side_effect = lambda _h: (
+        {f"Incremental.Show.2026/Incremental.Show.2026.S01E{ep:02d}.mkv" for ep in completed_eps},
+        9,
+    )
 
     # Initial: 0/9 complete -> all 9 protected
     r0 = scan_media_gaps(cfg, qb_client=mock_qb, use_qbittorrent=True)
