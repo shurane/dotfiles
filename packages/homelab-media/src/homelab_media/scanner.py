@@ -107,6 +107,7 @@ class _ScanContext:
     folder_indices: dict[MediaKind, FolderIndex]
     review_groups: dict[tuple[MediaKind, str, str], ReviewItem] = field(default_factory=dict)
     pending_tmdb: list[_Candidate] = field(default_factory=list)
+    in_progress_completed: dict[str, set[str]] = field(default_factory=dict)
 
 
 def _index_media_library(media_dir: Path) -> _LibraryIndex:
@@ -171,14 +172,15 @@ def _scan_single_dir(
     return subdirs, pruned_here, found_root_syncignore
 
 
-def _walk_torrent(item_path: Path) -> _TorrentWalk:
+def _walk_torrent(item_path: Path, *, allow_partial: bool = False) -> _TorrentWalk:
     """Walk a torrent directory once (one scandir per non-pruned directory).
 
     - Pruned extras directories (Extras/, Sample/, Subs/, Featurettes/, etc.) are
       recorded and skipped without opening or descending into them.
     - If a root `.syncignore` has zero patterns (`ignore_all`), short-circuits
       immediately before descending into any subdirectories.
-    - Aborts early if any partial-download marker (.part, .parts, .!qB) is found.
+    - Aborts early if any partial-download marker (.part, .parts, .!qB) is found,
+      unless `allow_partial=True` (used when qBittorrent supplies per-file progress).
     """
     walk = _TorrentWalk()
     stack: list[Path] = [item_path]
@@ -188,7 +190,7 @@ def _walk_torrent(item_path: Path) -> _TorrentWalk:
             subdirs, pruned_here, found_root_syncignore = _scan_single_dir(current, item_path, walk)
         except OSError:
             continue
-        if walk.has_partial:
+        if walk.has_partial and not allow_partial:
             return walk
         if found_root_syncignore:
             walk.syncignore = load_syncignore(item_path)
@@ -232,13 +234,14 @@ def scan_media_gaps(
 def _index_qbittorrent(
     report: GapReport,
     qb_future: Future[tuple[bool, list[TorrentItem]]] | None,
-) -> tuple[dict[str, TorrentItem], set[str]]:
-    """Populate report.in_progress and return (torrent_by_key, in_progress_names)."""
+    qb_client: QBittorrentClient | None = None,
+) -> tuple[dict[str, TorrentItem], dict[str, set[str]]]:
+    """Populate report.in_progress and return (torrent_by_key, in_progress_completed_by_key)."""
     torrent_by_key: dict[str, TorrentItem] = {}
-    in_progress_names: set[str] = set()
+    in_progress_completed: dict[str, set[str]] = {}
     if qb_future is None:
         report.qbittorrent_online = False
-        return torrent_by_key, in_progress_names
+        return torrent_by_key, in_progress_completed
 
     qb_online, torrents = qb_future.result()
     report.qbittorrent_online = qb_online
@@ -248,8 +251,14 @@ def _index_qbittorrent(
             torrent_by_key[key] = t
         if _is_torrent_in_progress(t):
             report.in_progress.append(t)
-            in_progress_names.update(keys)
-    return torrent_by_key, in_progress_names
+            completed: set[str] = set()
+            if qb_client is not None and t.hash:
+                raw_completed = qb_client.fetch_completed_files(t.hash)
+                if isinstance(raw_completed, set):
+                    completed = raw_completed
+            for key in keys:
+                in_progress_completed[key] = completed
+    return torrent_by_key, in_progress_completed
 
 
 def _build_candidate(
@@ -322,12 +331,13 @@ def _open_torrent_walk(
     kind: MediaKind,
     tracked: bool,
     report: GapReport,
+    allow_partial: bool = False,
 ) -> _TorrentWalk | None:
     """Return a `_TorrentWalk` for `top_entry`, or None if partial, non-regular, or dir-ignored."""
     item_path = Path(top_entry.path)
     if top_entry.is_dir(follow_symlinks=False):
-        walk = _walk_torrent(item_path)
-        if walk.has_partial:
+        walk = _walk_torrent(item_path, allow_partial=allow_partial)
+        if walk.has_partial and not allow_partial:
             return None
         if walk.syncignore is not None and walk.syncignore.ignore_all:
             report.ignored_items.append(
@@ -436,7 +446,14 @@ def _scan_torrent_entry(
 ) -> None:
     """Inspect a single top-level torrent directory or file and populate `ctx.report`."""
     report = ctx.report
-    walk = _open_torrent_walk(top_entry, kind=kind, tracked=tracked, report=report)
+    completed_files = ctx.in_progress_completed.get(top_entry.name)
+    walk = _open_torrent_walk(
+        top_entry,
+        kind=kind,
+        tracked=tracked,
+        report=report,
+        allow_partial=bool(completed_files),
+    )
     if walk is None:
         return
 
@@ -459,6 +476,10 @@ def _scan_torrent_entry(
     torrent_meta: dict[str, object] | None = None
     torrent_parent: ParentResolution | None = None
     for entry, rel_path in walk.files:
+        if completed_files is not None:
+            rel_posix = rel_path.as_posix()
+            if f"{torrent_name}/{rel_posix}" not in completed_files and rel_posix not in completed_files:
+                continue
         file_size = _filter_walked_file(
             entry,
             rel_path,
@@ -550,13 +571,14 @@ def _scan_with_clients(
     qb_future: Future[tuple[bool, list[TorrentItem]]] | None = None
 
     with ThreadPoolExecutor(max_workers=4) as pool:
+        active_qb_client: QBittorrentClient | None = None
         if use_qbittorrent:
-            client = qb_client or QBittorrentClient(
+            active_qb_client = qb_client or QBittorrentClient(
                 config.qbittorrent_url,
                 config.qbittorrent_user,
                 config.qbittorrent_pass,
             )
-            qb_future = pool.submit(client.fetch_torrents)
+            qb_future = pool.submit(active_qb_client.fetch_torrents)
 
         indexed_by_kind = {
             kind: _index_media_library(config.media_root(kind))
@@ -566,13 +588,14 @@ def _scan_with_clients(
             kind: build_folder_index(lib_idx.top_folders)
             for kind, lib_idx in indexed_by_kind.items()
         }
-        torrent_by_key, in_progress_names = _index_qbittorrent(report, qb_future)
+        torrent_by_key, in_progress_completed = _index_qbittorrent(report, qb_future, active_qb_client)
         ctx = _ScanContext(
             config=config,
             report=report,
             tmdb=tmdb,
             indexed_by_kind=indexed_by_kind,
             folder_indices=folder_indices,
+            in_progress_completed=in_progress_completed,
         )
 
         for kind in (MediaKind.TV, MediaKind.MOVIE):
@@ -584,7 +607,9 @@ def _scan_with_clients(
                 top_entries = sorted(root_it, key=lambda e: e.name)
 
             for top_entry in top_entries:
-                if top_entry.is_symlink() or top_entry.name in in_progress_names:
+                if top_entry.is_symlink():
+                    continue
+                if (completed := in_progress_completed.get(top_entry.name)) is not None and not completed:
                     continue
                 _scan_torrent_entry(ctx, kind, top_entry, tracked=top_entry.name in torrent_by_key)
 

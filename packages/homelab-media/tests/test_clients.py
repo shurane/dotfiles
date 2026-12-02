@@ -123,6 +123,30 @@ def test_qbittorrent_rejects_fails_and_handles_timeout(monkeypatch) -> None:
     assert items == []
 
 
+def test_qbittorrent_fetch_completed_files(monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/files":
+            return httpx.Response(
+                200,
+                json=[
+                    {"name": "Show/E01.mkv", "progress": 1.0},
+                    {"name": "Show/E02.mkv", "progress": 0.52},
+                ],
+            )
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    qb = QBittorrentClient("https://qb.local", "ehtesh", "secret")
+    assert qb.fetch_completed_files("abc123") == {"Show/E01.mkv"}
+
+
 def test_jellyfin_client_missing_key_and_success(monkeypatch) -> None:
     jf_no_key = JellyfinClient("https://jf.local", "")
     ok, msg = jf_no_key.trigger_refresh()

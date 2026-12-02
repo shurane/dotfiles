@@ -254,8 +254,10 @@ def test_end_to_end_realistic_library_sync_and_render(tmp_path: Path) -> None:
     for ep in range(1, 3):
         _make_dummy_video(show_delta / f"Show.Delta.S01E{ep:02d}.mkv")
 
-    # 6. In-progress torrent (must be protected)
-    _make_dummy_video(cfg.torrents_tv_dir / "Show.Active.2026" / "Show.Active.S01E01.mkv")
+    # 6. Semi-complete in-progress torrent (E01 complete -> ready to sync; E02 downloading -> protected)
+    show_active = cfg.torrents_tv_dir / "Show.Active.2026"
+    _make_dummy_video(show_active / "Show.Active.S01E01.mkv")
+    _make_dummy_video(show_active / "Show.Active.S01E02.mkv")
 
     # 7. .syncignore directory exclusion
     show_ignored = cfg.torrents_tv_dir / "Show.Ignored.2024"
@@ -272,6 +274,9 @@ def test_end_to_end_realistic_library_sync_and_render(tmp_path: Path) -> None:
             TorrentItem(hash="1", name="Show.Active.2026", progress=0.62, state="downloading"),
             TorrentItem(hash="2", name="Show.Alpha.2019.S01.1080p", progress=1.0, state="stalledUP"),
         ],
+    )
+    mock_qb.fetch_completed_files.side_effect = lambda h: (
+        {"Show.Active.2026/Show.Active.S01E01.mkv"} if h == "1" else set()
     )
 
     def _tmdb_side_effect(_kind, q: str):
@@ -298,7 +303,8 @@ def test_end_to_end_realistic_library_sync_and_render(tmp_path: Path) -> None:
     assert len(report1.flagged_for_review) == 1
     assert len(report1.conflicts) == 1
     assert report1.conflicts[0].reason == "TARGET_EXISTS_DIFFERENT_INODE"
-    assert len(report1.ready_to_sync) == 12  # 2 movies + 1 Alpha + 4 Beta + 3 Gamma + 2 Delta
+    assert len(report1.ready_to_sync) == 13  # 2 movies + 1 Alpha + 4 Beta + 3 Gamma + 2 Delta + 1 Active E01
+    assert not any(a.source_file.name == "Show.Active.S01E02.mkv" for a in report1.ready_to_sync)
     assert len(report1.skipped_extras) == 3  # Sample.mkv, Featurettes/, readme.txt
 
     reasons_by_torrent = {a.torrent_name: a.reason for a in report1.ready_to_sync}
@@ -338,11 +344,11 @@ def test_end_to_end_realistic_library_sync_and_render(tmp_path: Path) -> None:
     assert ".syncignore" in rendered
 
     summary = execute_sync(report1.ready_to_sync, cfg, dry_run=False)
-    assert summary.linked_count == 12
+    assert summary.linked_count == 13
     assert summary.errors == []
     assert (alpha_media / "S01E06.mkv").stat().st_ino == (show_alpha / "Show.Alpha.S01E06.mkv").stat().st_ino
 
     report2 = scan_media_gaps(cfg, qb_client=mock_qb, tmdb_client=mock_tmdb, use_qbittorrent=True)
     assert report2.ready_to_sync == []
-    assert report2.already_synced_count == 18
+    assert report2.already_synced_count == 19
     assert len(report2.conflicts) == 1
