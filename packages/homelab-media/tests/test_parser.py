@@ -9,6 +9,7 @@ from homelab_media.models import MediaKind, PathTraversalSecurityError
 from homelab_media.parser import (
     _format_episode_tag,
     assert_safe_target,
+    map_absolute_episode,
     parse_movie_target,
     parse_torrent_metadata,
     parse_tv_target,
@@ -234,3 +235,11 @@ def test_format_episode_tag_edge_cases(
     expected_val: int | str,
 ) -> None:
     assert _format_episode_tag(season, ep_start, ep_end) == (expected_tag, expected_val)
+
+
+def test_map_absolute_episode() -> None:
+    counts = [(1, 24), (2, 24)]
+    assert map_absolute_episode(1, counts) == (1, 1)
+    assert map_absolute_episode(24, counts) == (1, 24)
+    assert map_absolute_episode(25, counts) == (2, 1)
+    assert map_absolute_episode(48, counts) == (2, 24)

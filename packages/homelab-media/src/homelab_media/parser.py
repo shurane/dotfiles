@@ -229,6 +229,16 @@ def _format_episode_tag(season: int, ep_start: int, ep_end: int | None = None) -
     return f"S{season:02d}E{ep_start:02d}", ep_start
 
 
+def map_absolute_episode(abs_ep: int, season_counts: list[tuple[int, int]]) -> tuple[int, int]:
+    """Map an absolute episode number (e.g. 25) to (season, episode_in_season) using TMDB counts."""
+    remaining = abs_ep
+    for season_num, count in season_counts:
+        if remaining <= count:
+            return season_num, remaining
+        remaining -= count
+    return 1, abs_ep
+
+
 def parse_movie_target(
     torrent_name: str,
     filename: str,

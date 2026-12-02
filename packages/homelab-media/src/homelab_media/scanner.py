@@ -30,8 +30,10 @@ from homelab_media.parser import (
     FolderIndex,
     ParentResolution,
     _as_int,
+    _format_episode_tag,
     assert_safe_target,
     build_folder_index,
+    map_absolute_episode,
     movie_target_path,
     parse_movie_target,
     parse_torrent_metadata,
@@ -553,11 +555,23 @@ def _resolve_pending_tmdb(ctx: _ScanContext, pool: ThreadPoolExecutor) -> None:
                     cand.media_subdir, best_match.folder_name, cand.source_file.name
                 )
             else:
+                season_num = cand.season_num if cand.season_num is not None else 1
+                ep_filename = cand.target_file.name
+                if season_num == 1 and isinstance(cand.ep_val, int):
+                    season_counts = ctx.tmdb.get_season_episode_counts(best_match.tmdb_id)
+                    if isinstance(season_counts, list) and season_counts:
+                        mapped_season, mapped_ep = map_absolute_episode(cand.ep_val, season_counts)
+                        if mapped_season != season_num or mapped_ep != cand.ep_val:
+                            ep_tag, _ = _format_episode_tag(mapped_season, mapped_ep)
+                            season_num = mapped_season
+                            cand.season_num = mapped_season
+                            cand.ep_val = mapped_ep
+                            ep_filename = f"{ep_tag}{cand.target_file.suffix}"
                 cand.target_file = tv_target_path(
                     cand.media_subdir,
                     best_match.folder_name,
-                    cand.season_num if cand.season_num is not None else 1,
-                    cand.target_file.name,
+                    season_num,
+                    ep_filename,
                 )
             assert_safe_target(cand.target_file, cand.media_subdir)
 

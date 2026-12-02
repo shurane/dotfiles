@@ -47,6 +47,7 @@ class TmdbClient:
         self.timeout = timeout
         self._transport = transport
         self._cache: dict[tuple[MediaKind, str], list[TmdbMatch]] = {}
+        self._season_counts_cache: dict[int, list[tuple[int, int]]] = {}
         self._lock = threading.Lock()
         self._client: httpx.Client | None = None
 
@@ -146,3 +147,35 @@ class TmdbClient:
             return matches[0], matches
 
         return None, matches[:3]
+
+    def get_season_episode_counts(self, tmdb_id: int) -> list[tuple[int, int]]:
+        """Return [(season_number, episode_count), ...] for a TV show (season >= 1)."""
+        with self._lock:
+            if tmdb_id in self._season_counts_cache:
+                return self._season_counts_cache[tmdb_id]
+        if not self.is_configured or not tmdb_id:
+            return []
+
+        params: dict[str, str] = {}
+        if not self.read_token and self.api_key:
+            params["api_key"] = self.api_key
+        try:
+            with self._lock:
+                client = self._get_client()
+            resp = client.get(f"/tv/{tmdb_id}", params=params)
+            resp.raise_for_status()
+            seasons = resp.json().get("seasons") or []
+        except (httpx.HTTPError, ValueError):
+            return []
+
+        counts = sorted(
+            (int(s["season_number"]), int(s["episode_count"]))
+            for s in seasons
+            if isinstance(s.get("season_number"), int)
+            and s["season_number"] >= 1
+            and isinstance(s.get("episode_count"), int)
+            and s["episode_count"] > 0
+        )
+        with self._lock:
+            self._season_counts_cache[tmdb_id] = counts
+        return counts
