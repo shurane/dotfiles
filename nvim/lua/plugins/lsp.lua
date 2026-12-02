@@ -12,6 +12,7 @@ return {
       vim.lsp.enable("ruff")
       vim.lsp.enable("bashls")
       vim.lsp.enable("vtsls")
+      vim.lsp.enable("clojure_lsp")
 
       -- LSP keybindings
       vim.keymap.set("n", "gd", vim.lsp.buf.definition, { desc = "Go to definition" })
@@ -19,6 +20,7 @@ return {
       vim.keymap.set("n", "K", vim.lsp.buf.hover, { desc = "Hover documentation" })
       vim.keymap.set("n", "<leader>rn", vim.lsp.buf.rename, { desc = "Rename symbol" })
       vim.keymap.set("n", "<leader>ca", vim.lsp.buf.code_action, { desc = "Code action" })
+      vim.keymap.set("n", "<leader>cf", vim.lsp.buf.format, { desc = "Format buffer" })
       vim.keymap.set("n", "[d", vim.diagnostic.goto_prev, { desc = "Previous diagnostic" })
       vim.keymap.set("n", "]d", vim.diagnostic.goto_next, { desc = "Next diagnostic" })
     end,
