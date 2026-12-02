@@ -276,7 +276,7 @@ def test_end_to_end_realistic_library_sync_and_render(tmp_path: Path) -> None:
         ],
     )
     mock_qb.fetch_completed_files.side_effect = lambda h: (
-        {"Show.Active.2026/Show.Active.S01E01.mkv"} if h == "1" else set()
+        ({"Show.Active.2026/Show.Active.S01E01.mkv"}, 2) if h == "1" else (set(), 0)
     )
 
     def _tmdb_side_effect(_kind, q: str):
