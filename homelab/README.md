@@ -46,7 +46,13 @@ Wires Sonarr and Prowlarr together (root folder, hardlinks, `Season {season:00}`
 ./sonarr/bootstrap.py --apply                 # Apply wiring via REST APIs
 ```
 
-Optional flags: `--info` (diagnostics), `--test` (run test suite).
+Optional flag: `--info` (diagnostics).
+
+Run the bootstrap tests from the dotfiles root with:
+
+```bash
+PYTHONPATH=. uv run --project packages pytest homelab/sonarr/tests/test_bootstrap.py
+```
 
 ### 4. Health & Status Checks
 

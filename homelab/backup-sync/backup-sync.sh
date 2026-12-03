@@ -38,6 +38,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if ! backup_sync_acquire_lock /run/backup-sync.lock; then
+  printf '%s Backup sync already running; exiting without starting another clone.\n' "$(date --iso-8601=seconds)" >&2
+  exit 75
+fi
+
 root_source="$(findmnt -n -o SOURCE /)"
 boot_source="$(findmnt -n -o SOURCE /boot/firmware)"
 
@@ -124,7 +129,7 @@ dynamic_count="$(grep -c "^/" "$dynamic_skips" || true)"
 static_count="$(grep -c "^  /" "$static_summary" || true)"
 log "Starting SSD-to-SD fallback sync with rpi-clone using $exclude_count exclude patterns; $dynamic_count dynamic skips; $static_count static excluded dirs summarized"
 
-flock -n /run/backup-sync.lock /usr/local/sbin/rpi-clone -v -u --exclude-from="$runtime_excludes" mmcblk0 2>&1 \
+/usr/local/sbin/rpi-clone -v -u --exclude-from="$runtime_excludes" mmcblk0 2>&1 \
   | tee -a "$synced_report"
 
 end_epoch="$(date +%s)"
@@ -151,8 +156,8 @@ chown --reference="$REPORT_HOME" "$REPORT_DIR" "$REPORT_DIR/$skipped_report_name
 
 log "Writing reports to SD fallback: $REPORT_DIR/$skipped_report_name and $REPORT_DIR/$synced_report_name"
 mkdir -p /mnt/clone
-mount /dev/mmcblk0p2 /mnt/clone
 clone_mounted=1
+mount /dev/mmcblk0p2 /mnt/clone
 mkdir -p "/mnt/clone$REPORT_DIR"
 install -m 0644 "$skipped_report" "/mnt/clone$REPORT_DIR/$skipped_report_name"
 install -m 0644 "$synced_report" "/mnt/clone$REPORT_DIR/$synced_report_name"

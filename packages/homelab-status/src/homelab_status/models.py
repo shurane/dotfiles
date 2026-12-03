@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -120,9 +121,27 @@ class StatusContext:
         cache = self._get_version_cache()
         cache[image_id] = version
         cache_file = Path.home() / ".cache" / "homelab" / "image_versions.json"
-        with contextlib.suppress(OSError):
+        temp_path: Path | None = None
+        try:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=cache_file.parent,
+                prefix=f".{cache_file.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temp_file:
+                temp_path = Path(temp_file.name)
+                json.dump(cache, temp_file, indent=2)
+                temp_file.write("\n")
+            temp_path.replace(cache_file)
+        except OSError:
+            pass
+        finally:
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    temp_path.unlink()
 
     @property
     def disk_usage(self) -> list[dict[str, Any]] | None:

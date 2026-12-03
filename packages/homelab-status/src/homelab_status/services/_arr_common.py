@@ -8,8 +8,25 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 import httpx
+from pydantic import TypeAdapter, ValidationError
 
 from homelab_status.models import HealthStatus, ServiceResult
+
+_ARR_LIST_PAYLOAD = TypeAdapter(list[dict[str, Any]])
+_ARR_DICT_PAYLOAD = TypeAdapter(dict[str, Any])
+_ARR_LIST_ENDPOINTS = frozenset(
+    {
+        "health",
+        "rootfolder",
+        "series",
+        "downloadclient",
+        "indexer",
+        "notification",
+        "indexerstatus",
+        "applications",
+    }
+)
+_ARR_DICT_ENDPOINTS = frozenset({"queue", "mediamanagement", "naming", "indexerstats"})
 
 if TYPE_CHECKING:
     from homelab_status.models import StatusContext
@@ -86,7 +103,15 @@ async def _fetch_arr_endpoints(
             if resp.status_code != 200:
                 api_errors.append(f"{path}: HTTP {resp.status_code}")
                 return
-            payloads[key] = resp.json()
+            payload = resp.json()
+            if key in _ARR_LIST_ENDPOINTS:
+                payloads[key] = _ARR_LIST_PAYLOAD.validate_python(payload)
+            elif key in _ARR_DICT_ENDPOINTS:
+                payloads[key] = _ARR_DICT_PAYLOAD.validate_python(payload)
+            else:
+                api_errors.append(f"{path}: no response shape defined for endpoint '{key}'")
+        except ValidationError as exc:
+            api_errors.append(f"{path}: unexpected response shape ({exc.title})")
         except Exception as exc:
             api_errors.append(f"{path}: {exc}")
 

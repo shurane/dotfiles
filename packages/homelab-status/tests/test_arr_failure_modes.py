@@ -68,6 +68,7 @@ def _sonarr_transport(
     indexers: list[dict[str, Any]] | None = None,
     notifications: list[dict[str, Any]] | None = None,
     copy_using_hardlinks: bool = True,
+    response_overrides: dict[str, Any] | None = None,
 ) -> httpx.MockTransport:
     def _handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -137,6 +138,8 @@ def _sonarr_transport(
                 "specialsFolderFormat": "Season 00",
             },
         }
+        if response_overrides is not None and path in response_overrides:
+            return httpx.Response(200, json=response_overrides[path])
         if path in routes:
             return httpx.Response(200, json=routes[path])
         return httpx.Response(404)
@@ -154,6 +157,7 @@ def _prowlarr_transport(
     indexer_statuses: list[dict[str, Any]] | None = None,
     applications: list[dict[str, Any]] | None = None,
     indexer_stats: dict[str, Any] | None = None,
+    response_overrides: dict[str, Any] | None = None,
 ) -> httpx.MockTransport:
     def _handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -192,6 +196,8 @@ def _prowlarr_transport(
                 else indexer_stats
             ),
         }
+        if response_overrides is not None and path in response_overrides:
+            return httpx.Response(200, json=response_overrides[path])
         if path in routes:
             return httpx.Response(200, json=routes[path])
         return httpx.Response(404)
@@ -235,6 +241,31 @@ async def test_check_prowlarr_healthy() -> None:
     assert any("Nyaa.si" in b for b in res.branches)
     assert any("Sonarr" in b and "fullSync" in b for b in res.branches)
     assert any("42" in b and "7" in b for b in res.branches)
+
+
+@pytest.mark.anyio
+async def test_arr_list_endpoint_rejects_object_payload() -> None:
+    ctx = _make_mock_context()
+
+    with _patch_async_client(_sonarr_transport(response_overrides={"/api/v3/health": {}})):
+        sonarr_result = await check_sonarr(ctx)
+    assert sonarr_result.status == HealthStatus.UNHEALTHY
+    assert "/api/v3/health: unexpected response shape" in (sonarr_result.error or "")
+
+    with _patch_async_client(_prowlarr_transport(response_overrides={"/api/v1/indexer": {}})):
+        prowlarr_result = await check_prowlarr(ctx)
+    assert prowlarr_result.status == HealthStatus.UNHEALTHY
+    assert "/api/v1/indexer: unexpected response shape" in (prowlarr_result.error or "")
+
+
+@pytest.mark.anyio
+async def test_arr_dictionary_endpoint_rejects_list_payload() -> None:
+    ctx = _make_mock_context()
+    with _patch_async_client(_sonarr_transport(response_overrides={"/api/v3/queue": []})):
+        result = await check_sonarr(ctx)
+
+    assert result.status == HealthStatus.UNHEALTHY
+    assert "/api/v3/queue: unexpected response shape" in (result.error or "")
 
 
 @pytest.mark.anyio

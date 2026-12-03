@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from homelab_media.models import ActionType, PathTraversalSecurityError, SyncAction
+from homelab_media.models import ActionType, FileIdentity, PathTraversalSecurityError, SyncAction
 from homelab_media.parser import assert_safe_target
 
 if TYPE_CHECKING:
@@ -26,29 +27,53 @@ class ExecutionSummary:
     linked_actions: list[SyncAction] = field(default_factory=list)
 
 
-def _record_existing_target(target: Path, tgt_ino: int, src_ino: int, summary: ExecutionSummary) -> None:
+def _record_existing_target(
+    target: Path,
+    target_identity: FileIdentity,
+    source_identity: FileIdentity,
+    summary: ExecutionSummary,
+) -> None:
     """Record whether an already-existing target file is an inode match or a conflict."""
-    if tgt_ino == src_ino:
+    if target_identity == source_identity:
         summary.already_synced_count += 1
     else:
         summary.errors.append(
-            f"Conflict at {target}: already exists with different inode ({tgt_ino} != {src_ino})"
+            f"Conflict at {target}: already exists with different file identity "
+            f"(device/inode {target_identity} != {source_identity})"
         )
 
 
-def _create_hardlink(source: Path, target: Path, src_ino: int, summary: ExecutionSummary) -> bool:
+def _create_hardlink(
+    source: Path,
+    target: Path,
+    source_identity: FileIdentity,
+    summary: ExecutionSummary,
+) -> bool:
     """Create the hardlink on disk and verify its inode. Returns True if newly linked."""
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         os.link(source, target)
-        if target.lstat().st_ino != src_ino:
-            summary.errors.append(f"Inode mismatch after hardlink for {target}")
+        linked_stat = target.lstat()
+        linked_identity = (linked_stat.st_dev, linked_stat.st_ino)
+        if linked_identity != source_identity:
+            summary.errors.append(f"File identity mismatch after hardlink for {target}")
             return False
     except FileExistsError:
-        _record_existing_target(target, target.lstat().st_ino, src_ino, summary)
+        target_stat = target.lstat()
+        _record_existing_target(
+            target,
+            (target_stat.st_dev, target_stat.st_ino),
+            source_identity,
+            summary,
+        )
         return False
     except OSError as exc:
-        summary.errors.append(f"Failed to hardlink {source} -> {target}: {exc}")
+        if exc.errno == errno.EXDEV:
+            summary.errors.append(
+                f"Cannot hardlink {source} -> {target}: source and destination must be on the same filesystem"
+            )
+        else:
+            summary.errors.append(f"Failed to hardlink {source} -> {target}: {exc}")
         return False
     return True
 
@@ -79,21 +104,22 @@ def _execute_one(
     if src_st is None or not stat.S_ISREG(src_st.st_mode):
         summary.errors.append(f"Refusing non-regular or symlink source: {source}")
         return
-    src_ino = src_st.st_ino
+    source_identity = (src_st.st_dev, src_st.st_ino)
 
     try:
-        tgt_ino = target.lstat().st_ino
+        target_stat = target.lstat()
+        target_identity = (target_stat.st_dev, target_stat.st_ino)
     except FileNotFoundError:
-        tgt_ino = None
+        target_identity = None
     except OSError as exc:
         summary.errors.append(f"Failed to stat target {target}: {exc}")
         return
 
-    if tgt_ino is not None:
-        _record_existing_target(target, tgt_ino, src_ino, summary)
+    if target_identity is not None:
+        _record_existing_target(target, target_identity, source_identity, summary)
         return
 
-    if not dry_run and not _create_hardlink(source, target, src_ino, summary):
+    if not dry_run and not _create_hardlink(source, target, source_identity, summary):
         return
 
     summary.linked_count += 1

@@ -7,6 +7,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from conftest import make_sparse_video as _make_dummy_video
 from conftest import make_test_config as _make_config
 from homelab_media.clients.qbittorrent import QBittorrentClient
@@ -16,6 +17,57 @@ from homelab_media.models import ActionType, TorrentItem
 from homelab_media.renderer import render_gap_report
 from homelab_media.scanner import scan_media_gaps
 from rich.console import Console
+
+
+def _force_scandir_order(
+    monkeypatch: pytest.MonkeyPatch,
+    directory: Path,
+    names: list[str],
+) -> None:
+    real_scandir = os.scandir
+
+    class OrderedScandir:
+        def __init__(self, path: str | os.PathLike[str]) -> None:
+            self.path = path
+
+        def __enter__(self):
+            with real_scandir(self.path) as entries:
+                by_name = {entry.name: entry for entry in entries}
+            return iter(by_name[name] for name in names)
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    def ordered_scandir(path: str | os.PathLike[str] = "."):
+        if Path(path) == directory:
+            return OrderedScandir(path)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", ordered_scandir)
+
+
+def _force_same_inode_on_different_devices(monkeypatch: pytest.MonkeyPatch, config) -> None:
+    real_stat = os.stat
+
+    def device_stat(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        result = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        target_path = Path(os.fsdecode(os.fspath(path)))
+        if target_path.is_relative_to(config.media_dir):
+            device = 1
+        elif target_path.is_relative_to(config.torrents_dir):
+            device = 2
+        else:
+            return result
+        values = list(result)
+        values[2] = device
+        return os.stat_result(values)
+
+    monkeypatch.setattr(os, "stat", device_stat)
 
 
 def test_inode_alias_discovery_marks_already_synced(tmp_path: Path) -> None:
@@ -29,6 +81,24 @@ def test_inode_alias_discovery_marks_already_synced(tmp_path: Path) -> None:
     report = scan_media_gaps(cfg, use_qbittorrent=False)
     assert report.already_synced_count == 1
     assert report.ready_to_sync == []
+
+
+def test_equal_inode_on_different_devices_is_a_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_config(tmp_path)
+    source = cfg.torrents_movies_dir / "Supergirl.2026.1080p.mkv"
+    target = cfg.media_movies_dir / "Supergirl (2026)" / "Supergirl (2026).mkv"
+    _make_dummy_video(source)
+    _make_dummy_video(target)
+    _force_same_inode_on_different_devices(monkeypatch, cfg)
+
+    report = scan_media_gaps(cfg, use_qbittorrent=False)
+
+    assert report.already_synced_count == 0
+    assert len(report.conflicts) == 1
+    assert report.conflicts[0].target_file == target
 
 
 def test_partial_season_fill_detects_missing_episode(tmp_path: Path) -> None:
@@ -82,6 +152,85 @@ def test_in_progress_torrents_protected(tmp_path: Path) -> None:
     assert report.in_progress[0].name == "Journal.with.Witch.2026"
     assert len(report.ready_to_sync) == 1
     assert report.ready_to_sync[0].torrent_name == "The.Lego.Movie.2014.mkv"
+
+
+@pytest.mark.parametrize(
+    "entry_order",
+    [
+        ["Show.Active.S01E02.mkv.!qB", ".syncignore", "Show.Active.S01E01.mkv", "Show.Active.S01E03.mkv"],
+        [".syncignore", "Show.Active.S01E02.mkv.!qB", "Show.Active.S01E01.mkv", "Show.Active.S01E03.mkv"],
+    ],
+    ids=["partial-marker-first", "partial-marker-after-ignore"],
+)
+def test_in_progress_torrent_scans_completed_files_and_applies_syncignore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_order: list[str],
+) -> None:
+    cfg = _make_config(tmp_path)
+    torrent_name = "Show.Active.2026"
+    show = cfg.torrents_tv_dir / torrent_name
+    complete_keep = "Show.Active.S01E01.mkv"
+    partial = "Show.Active.S01E02.mkv.!qB"
+    complete_ignore = "Show.Active.S01E03.mkv"
+    _make_dummy_video(show / complete_keep)
+    (show / partial).write_bytes(b"partial")
+    _make_dummy_video(show / complete_ignore)
+    (show / ".syncignore").write_text("*E03*\n", encoding="utf-8")
+    _force_scandir_order(monkeypatch, show, entry_order)
+
+    mock_qb = MagicMock(spec=QBittorrentClient)
+    mock_qb.fetch_torrents.return_value = (
+        True,
+        [TorrentItem(hash="active", name=torrent_name, progress=0.5, state="downloading")],
+    )
+    mock_qb.fetch_completed_files.return_value = (
+        {f"{torrent_name}/{complete_keep}", f"{torrent_name}/{complete_ignore}"},
+        3,
+    )
+
+    report = scan_media_gaps(cfg, qb_client=mock_qb)
+
+    assert [action.source_file.name for action in report.ready_to_sync] == [complete_keep]
+    assert [action.source_file.name for action in report.ignored_items] == [complete_ignore]
+    assert not any(action.source_file.name == partial for action in report.ready_to_sync)
+
+
+@pytest.mark.parametrize(
+    "entry_order",
+    [
+        ["Show.Active.S01E02.mkv.!qB", ".syncignore", "Show.Active.S01E01.mkv"],
+        [".syncignore", "Show.Active.S01E02.mkv.!qB", "Show.Active.S01E01.mkv"],
+    ],
+    ids=["partial-marker-first", "partial-marker-after-ignore"],
+)
+def test_in_progress_torrent_with_empty_syncignore_is_fully_ignored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_order: list[str],
+) -> None:
+    cfg = _make_config(tmp_path)
+    torrent_name = "Show.Active.2026"
+    show = cfg.torrents_tv_dir / torrent_name
+    complete = "Show.Active.S01E01.mkv"
+    partial = "Show.Active.S01E02.mkv.!qB"
+    _make_dummy_video(show / complete)
+    (show / partial).write_bytes(b"partial")
+    (show / ".syncignore").write_text("# intentionally ignore the full torrent\n", encoding="utf-8")
+    _force_scandir_order(monkeypatch, show, entry_order)
+
+    mock_qb = MagicMock(spec=QBittorrentClient)
+    mock_qb.fetch_torrents.return_value = (
+        True,
+        [TorrentItem(hash="active", name=torrent_name, progress=0.5, state="downloading")],
+    )
+    mock_qb.fetch_completed_files.return_value = ({f"{torrent_name}/{complete}"}, 2)
+
+    report = scan_media_gaps(cfg, qb_client=mock_qb)
+
+    assert report.ready_to_sync == []
+    assert len(report.ignored_items) == 1
+    assert report.ignored_items[0].source_file.name == ".syncignore"
 
 
 def test_offline_qbittorrent_fallback_and_untracked_items(tmp_path: Path) -> None:

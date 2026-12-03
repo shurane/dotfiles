@@ -22,6 +22,17 @@ def test_inventory_db_and_sql_queries() -> None:
             ],
         },
         {
+            "Type": "Movie",
+            "Name": "Big Movie",
+            "Path": "/mnt/mango/media/movies/Big Movie (2020)/Big Movie (2020) 720p.mkv",
+            "MediaSources": [
+                {
+                    "Size": 1024**2,
+                    "MediaStreams": [{"Type": "Video", "Width": 1280, "Height": 720, "Codec": "h264"}],
+                }
+            ],
+        },
+        {
             "Type": "Episode",
             "SeriesName": "Some Show",
             "ParentIndexNumber": 1,
@@ -42,7 +53,11 @@ def test_inventory_db_and_sql_queries() -> None:
             "SELECT kind, title, resolution FROM items ORDER BY size_bytes DESC",
         )
         assert cols == ["kind", "title", "resolution"]
-        assert rows == [("movie", "Big Movie", "2160p"), ("tv", "Some Show", "1080p")]
+        assert rows == [
+            ("movie", "Big Movie", "2160p"),
+            ("tv", "Some Show", "1080p"),
+            ("movie", "Big Movie", "720p"),
+        ]
 
         buf = StringIO()
         render_inventory_summary(conn, Console(file=buf, force_terminal=False, width=120), limit=5)
@@ -50,5 +65,8 @@ def test_inventory_db_and_sql_queries() -> None:
         assert "Big Movie" in out
         assert "Some Show" in out
         assert "12.0 GiB" in out
+        overall = out.split("Top 5 Largest Overall", 1)[1].split("Top 5 Largest Shows", 1)[0]
+        movie_summary = next(line for line in overall.splitlines() if "Big Movie" in line)
+        assert "2160p" in movie_summary
     finally:
         conn.close()

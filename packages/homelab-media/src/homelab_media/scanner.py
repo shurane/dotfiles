@@ -17,6 +17,7 @@ from homelab_media.filter import SyncIgnore, check_name_skip, check_size_skip, i
 from homelab_media.models import (
     ActionType,
     CandidateOption,
+    FileIdentity,
     GapReport,
     MediaKind,
     ReasonCode,
@@ -69,7 +70,7 @@ class _Candidate:
     kind: MediaKind
     torrent_name: str
     source_file: Path
-    source_ino: int
+    source_identity: FileIdentity
     file_size: int
     tracked: bool
     media_subdir: Path
@@ -83,7 +84,7 @@ class _Candidate:
 class _TorrentWalk:
     """Result of walking one torrent once."""
 
-    files: list[tuple[os.DirEntry[str], Path]] = field(default_factory=list)
+    files: list[tuple[os.DirEntry[str], Path, FileIdentity]] = field(default_factory=list)
     pruned_dirs: list[Path] = field(default_factory=list)
     has_partial: bool = False
     syncignore: SyncIgnore | None = None
@@ -93,9 +94,9 @@ class _TorrentWalk:
 class _LibraryIndex:
     """In-memory snapshot of a media library root (TV or movies) from a single walk."""
 
-    inodes: set[int] = field(default_factory=set)
+    inodes: set[FileIdentity] = field(default_factory=set)
     top_folders: set[str] = field(default_factory=set)
-    target_inodes: dict[Path, int] = field(default_factory=dict)
+    target_inodes: dict[Path, FileIdentity] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -122,6 +123,7 @@ def _index_media_library(media_dir: Path) -> _LibraryIndex:
     while stack:
         current, is_root = stack.pop()
         try:
+            directory_device = current.stat().st_dev
             with os.scandir(current) as it:
                 for entry in it:
                     if entry.is_symlink():
@@ -131,9 +133,9 @@ def _index_media_library(media_dir: Path) -> _LibraryIndex:
                             idx.top_folders.add(entry.name)
                         stack.append((Path(entry.path), False))
                     elif entry.is_file(follow_symlinks=False):
-                        ino = entry.inode()
-                        idx.inodes.add(ino)
-                        idx.target_inodes[Path(entry.path)] = ino
+                        identity = (directory_device, entry.inode())
+                        idx.inodes.add(identity)
+                        idx.target_inodes[Path(entry.path)] = identity
         except OSError:
             continue
 
@@ -154,6 +156,7 @@ def _scan_single_dir(
     subdirs: list[Path] = []
     pruned_here: list[Path] = []
     found_root_syncignore = False
+    directory_device = current.stat().st_dev
     with os.scandir(current) as it:
         for entry in it:
             if entry.is_symlink():
@@ -165,12 +168,13 @@ def _scan_single_dir(
                     subdirs.append(Path(entry.path))
             elif entry.name.endswith(PARTIAL_SUFFIXES):
                 walk.has_partial = True
-                return subdirs, pruned_here, False
             elif entry.is_file(follow_symlinks=False):
                 if entry.name == ".syncignore" and current == item_path:
                     found_root_syncignore = True
                 else:
-                    walk.files.append((entry, Path(entry.path).relative_to(item_path)))
+                    walk.files.append(
+                        (entry, Path(entry.path).relative_to(item_path), (directory_device, entry.inode()))
+                    )
     return subdirs, pruned_here, found_root_syncignore
 
 
@@ -275,6 +279,7 @@ def _build_candidate(
     torrent_name: str,
     entry: os.DirEntry[str],
     rel_path: Path,
+    source_identity: FileIdentity,
     file_size: int,
     tracked: bool,
     torrent_meta: dict[str, object],
@@ -298,7 +303,7 @@ def _build_candidate(
             kind=kind,
             torrent_name=torrent_name,
             source_file=source_file,
-            source_ino=entry.inode(),
+            source_identity=source_identity,
             file_size=file_size,
             tracked=tracked,
             media_subdir=media_subdir,
@@ -321,7 +326,7 @@ def _build_candidate(
         kind=kind,
         torrent_name=torrent_name,
         source_file=source_file,
-        source_ino=entry.inode(),
+        source_identity=source_identity,
         file_size=file_size,
         tracked=tracked,
         media_subdir=media_subdir,
@@ -360,7 +365,9 @@ def _open_torrent_walk(
             return None
         return walk
     if top_entry.is_file(follow_symlinks=False):
-        return _TorrentWalk(files=[(top_entry, Path(top_entry.name))])
+        file_stat = top_entry.stat(follow_symlinks=False)
+        identity = (file_stat.st_dev, file_stat.st_ino)
+        return _TorrentWalk(files=[(top_entry, Path(top_entry.name), identity)])
     return None
 
 
@@ -388,6 +395,7 @@ def _filter_walked_file(
     tracked: bool,
     syncignore: SyncIgnore | None,
     lib_index: _LibraryIndex,
+    source_identity: FileIdentity,
     report: GapReport,
 ) -> int | None:
     """Filter a walked file and return its `st_size` if it is a candidate, else None."""
@@ -405,7 +413,7 @@ def _filter_walked_file(
         )
         return None
 
-    if entry.inode() in lib_index.inodes:
+    if source_identity in lib_index.inodes:
         report.already_synced_count += 1
         return None
 
@@ -482,7 +490,7 @@ def _scan_torrent_entry(
 
     torrent_meta: dict[str, object] | None = None
     torrent_parent: ParentResolution | None = None
-    for entry, rel_path in walk.files:
+    for entry, rel_path, source_identity in walk.files:
         if completed_files is not None:
             rel_posix = rel_path.as_posix()
             if f"{torrent_name}/{rel_posix}" not in completed_files and rel_posix not in completed_files:
@@ -495,6 +503,7 @@ def _scan_torrent_entry(
             tracked=tracked,
             syncignore=walk.syncignore,
             lib_index=lib_index,
+            source_identity=source_identity,
             report=report,
         )
         if file_size is None:
@@ -510,6 +519,7 @@ def _scan_torrent_entry(
             torrent_name=torrent_name,
             entry=entry,
             rel_path=rel_path,
+            source_identity=source_identity,
             file_size=file_size,
             tracked=tracked,
             torrent_meta=torrent_meta,
@@ -681,9 +691,9 @@ def _finalize_item(
 ) -> None:
     """Check conflicts/confidence and append the finalized candidate to `ctx.report`."""
     report = ctx.report
-    target_ino = ctx.indexed_by_kind[cand.kind].target_inodes.get(cand.target_file)
-    if target_ino is not None:
-        if target_ino == cand.source_ino:
+    target_identity = ctx.indexed_by_kind[cand.kind].target_inodes.get(cand.target_file)
+    if target_identity is not None:
+        if target_identity == cand.source_identity:
             report.already_synced_count += 1
             return
         report.conflicts.append(

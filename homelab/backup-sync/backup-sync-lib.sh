@@ -1,5 +1,15 @@
 #!/bin/bash
 
+backup_sync_acquire_lock() {
+  local lock_path="$1"
+  exec {BACKUP_SYNC_LOCK_FD}>"$lock_path"
+  if ! flock -n "$BACKUP_SYNC_LOCK_FD"; then
+    exec {BACKUP_SYNC_LOCK_FD}>&-
+    unset BACKUP_SYNC_LOCK_FD
+    return 1
+  fi
+}
+
 backup_sync_regex_escape() {
   local value="$1"
   value="${value//\\/\\\\}"

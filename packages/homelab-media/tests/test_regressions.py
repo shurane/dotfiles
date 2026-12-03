@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -99,9 +100,9 @@ def test_lexical_assert_safe_target_zero_lstat_and_rejects_escapes(
     lstats: list[str] = []
     real_lstat = os.lstat
 
-    def counting_lstat(path: str | os.PathLike[str], *a: object, **k: object) -> os.stat_result:
+    def counting_lstat(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> os.stat_result:
         lstats.append(os.fspath(path))
-        return real_lstat(path, *a, **k)  # type: ignore[arg-type]
+        return real_lstat(path, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, "lstat", counting_lstat)
 
@@ -142,6 +143,33 @@ def test_executor_blocks_symlink_escape_via_follow_symlinks(tmp_path: Path) -> N
     assert summary.linked_count == 0
     assert len(summary.errors) == 1
     assert "escapes media root" in summary.errors[0]
+
+
+def test_executor_explains_cross_device_hardlink_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    src = cfg.torrents_movies_dir / "Movie.2020.mkv"
+    src.write_bytes(b"video")
+    action = SyncAction(
+        torrent_name="Movie.2020.mkv",
+        source_file=src,
+        target_file=cfg.media_movies_dir / "Movie (2020)" / "Movie (2020).mkv",
+        kind=MediaKind.MOVIE,
+        action_type=ActionType.SYNC,
+        reason="PARSED_TITLE_YEAR",
+    )
+
+    def raise_cross_device(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr("homelab_media.executor.os.link", raise_cross_device)
+    summary = execute_sync([action], cfg, dry_run=False)
+
+    assert summary.linked_count == 0
+    assert len(summary.errors) == 1
+    assert "same filesystem" in summary.errors[0]
 
 
 def test_tmdb_preserves_season_zero_for_specials(tmp_path: Path) -> None:

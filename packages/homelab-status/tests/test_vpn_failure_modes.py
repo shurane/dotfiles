@@ -11,6 +11,7 @@ from homelab_status.services.gluetun import (
     IpDetails,
     _fetch_gluetun_ip,
     _format_bytes,
+    _parse_cloudflare_trace,
     _parse_dns_whoami,
     _parse_ipinfo,
     _parse_tun_stats,
@@ -166,6 +167,11 @@ def _default_exec_map(
 
 
 def test_helper_parsers() -> None:
+    assert _parse_cloudflare_trace("ip=185.107.44.204\nloc=NL\n") == IpDetails(
+        ip="185.107.44.204", country="NL", org="ProtonVPN"
+    )
+    assert _parse_cloudflare_trace("loc=NL\n") is None
+
     # Test _parse_tun_stats
     sample_tun = (
         "3: tun0: <POINTOPOINT,UP>\n"
@@ -266,13 +272,12 @@ async def test_failure_mode_killswitch_tunnel_down() -> None:
 @pytest.mark.anyio
 async def test_failure_mode_ip_leak() -> None:
     """Critical leak: Gluetun's egress IP matches the host ISP IP."""
-    ctx = _create_mock_context(exec_map=_default_exec_map())
     leaked_ip = IpDetails("198.51.100.1", "US", "WA", "Seattle", "AS6079 RCN")
+    exec_map = _default_exec_map()
+    exec_map["cdn-cgi/trace"] = (0, f"ip={leaked_ip.ip}\nloc=US\n")
+    ctx = _create_mock_context(exec_map=exec_map)
 
-    with (
-        patch("homelab_status.services.gluetun._fetch_host_ip", AsyncMock(return_value=leaked_ip)),
-        patch("homelab_status.services.gluetun._fetch_gluetun_ip", AsyncMock(return_value=leaked_ip)),
-    ):
+    with patch("homelab_status.services.gluetun._fetch_host_ip", AsyncMock(return_value=leaked_ip)):
         report = await run_vpn_deep_check(ctx)
 
     assert report.all_passed is False

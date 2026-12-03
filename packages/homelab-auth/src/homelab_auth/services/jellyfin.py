@@ -234,15 +234,20 @@ def upsert_jellyfin_admin_permissions(db: sqlite3.Connection, user_id: str) -> N
             [(kind, user_id, value) for kind, value in JELLYFIN_PERMISSION_VALUES.items()],
         )
 
-    db.execute("delete from Preferences where UserId = ?", (user_id,))
     pref_cols = {row[1] for row in db.execute("pragma table_info(Preferences)")}
+    existing_preference_kinds = {
+        row[0] for row in db.execute("select Kind from Preferences where UserId = ?", (user_id,))
+    }
+    missing_preference_kinds = [
+        kind for kind in JELLYFIN_PREFERENCE_KINDS if kind not in existing_preference_kinds
+    ]
     if "Preference_Preferences_Guid" in pref_cols:
         db.executemany(
             """
             insert into Preferences (Kind, Preference_Preferences_Guid, RowVersion, UserId, Value)
             values (?, null, 0, ?, '')
             """,
-            [(kind, user_id) for kind in JELLYFIN_PREFERENCE_KINDS],
+            [(kind, user_id) for kind in missing_preference_kinds],
         )
     else:
         db.executemany(
@@ -250,7 +255,7 @@ def upsert_jellyfin_admin_permissions(db: sqlite3.Connection, user_id: str) -> N
             insert into Preferences (Kind, RowVersion, UserId, Value)
             values (?, 0, ?, '')
             """,
-            [(kind, user_id) for kind in JELLYFIN_PREFERENCE_KINDS],
+            [(kind, user_id) for kind in missing_preference_kinds],
         )
 
 

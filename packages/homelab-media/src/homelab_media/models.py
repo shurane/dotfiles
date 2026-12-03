@@ -19,6 +19,9 @@ class MediaKind(StrEnum):
     MOVIE = "movies"
 
 
+type FileIdentity = tuple[int, int]
+
+
 class ActionType(StrEnum):
     """Classification of a media file or directory action during gap scanning."""
 

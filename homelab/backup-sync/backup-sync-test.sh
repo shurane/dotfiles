@@ -67,4 +67,24 @@ grep -F "  $tmpdir/My Photos/cache" "$tmpdir/summary" >/dev/null || fail 'path w
 grep -F 'files: 1' "$tmpdir/summary" >/dev/null || fail 'file count missing from summary'
 grep -F 'top-level entries:' "$tmpdir/summary" >/dev/null || fail 'top-level entries missing from summary'
 
-printf 'backup-sync parser tests passed\n'
+lock_path="$tmpdir/backup.lock"
+holder_ready="$tmpdir/holder-ready"
+holder_cleanup="$tmpdir/holder-cleanup"
+bash -c 'source "$1"; backup_sync_acquire_lock "$2"; touch "$3"; trap '\''touch "$4"; sleep 0.3'\'' EXIT; sleep 0.1' _ "$script_dir/backup-sync-lib.sh" "$lock_path" "$holder_ready" "$holder_cleanup" &
+holder_pid=$!
+for _ in {1..50}; do
+  [[ -e "$holder_ready" ]] && break
+  sleep 0.01
+done
+[[ -e "$holder_ready" ]] || fail 'lock holder did not start'
+for _ in {1..50}; do
+  [[ -e "$holder_cleanup" ]] && break
+  sleep 0.01
+done
+[[ -e "$holder_cleanup" ]] || fail 'lock holder did not enter simulated cleanup'
+bash -c 'source "$1"; backup_sync_acquire_lock "$2"' _ "$script_dir/backup-sync-lib.sh" "$lock_path" && fail 'lock must remain held during cleanup'
+wait "$holder_pid"
+[[ -e "$holder_cleanup" ]] || fail 'simulated cleanup did not run while holder owned lock'
+bash -c 'source "$1"; backup_sync_acquire_lock "$2"' _ "$script_dir/backup-sync-lib.sh" "$lock_path" || fail 'lock should be available after holder cleanup'
+
+printf 'backup-sync tests passed\n'

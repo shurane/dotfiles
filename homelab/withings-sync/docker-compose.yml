@@ -9,6 +9,7 @@ services:
       - /etc/localtime:/etc/localtime:ro
       - ./config:/config
       - ./entrypoint.py:/home/withings-sync/entrypoint.py:ro
+      - ./sync_metrics.py:/home/withings-sync/sync_metrics.py:ro
     entrypoint: ["/home/withings-sync/entrypoint.py"]
     command: ["cron"]
     healthcheck:

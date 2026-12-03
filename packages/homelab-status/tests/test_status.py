@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -145,6 +146,48 @@ def test_service_result_health() -> None:
 
     res_deg = ServiceResult("test", "Test", "container-1", HealthStatus.DEGRADED, 12.0, "Degraded")
     assert res_deg.is_healthy is False
+
+
+def test_version_cache_is_replaced_without_temporary_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    ctx = StatusContext(
+        username="user",
+        password="password",
+        base_domain="example.com",
+        lan_host="server.lan",
+        docker_client=None,
+    )
+
+    ctx._save_version_cache("image-id", "v1.2.3")
+
+    cache_path = tmp_path / ".cache" / "homelab" / "image_versions.json"
+    assert json.loads(cache_path.read_text(encoding="utf-8")) == {"image-id": "v1.2.3"}
+    assert list(cache_path.parent.iterdir()) == [cache_path]
+
+
+def test_version_cache_replace_failure_preserves_existing_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    ctx = StatusContext(
+        username="user",
+        password="password",
+        base_domain="example.com",
+        lan_host="server.lan",
+        docker_client=None,
+    )
+    cache_path = tmp_path / ".cache" / "homelab" / "image_versions.json"
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_text('{"existing-image": "v0.9.0"}\n', encoding="utf-8")
+
+    def _fail_replace(_path: Path, _target: Path) -> Path:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(Path, "replace", _fail_replace)
+    ctx._save_version_cache("new-image", "v1.2.3")
+
+    assert json.loads(cache_path.read_text(encoding="utf-8")) == {"existing-image": "v0.9.0"}
+    assert list(cache_path.parent.iterdir()) == [cache_path]
 
 
 def test_cli_help() -> None:

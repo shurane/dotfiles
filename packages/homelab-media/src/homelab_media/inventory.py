@@ -94,14 +94,14 @@ def render_inventory_summary(conn: sqlite3.Connection, console: Console, *, limi
             f"Top {limit} Largest Overall",
             "bold cyan",
             ("SELECT kind, title, COUNT(*) AS files, SUM(size_bytes) AS bytes, "
-            "MAX(resolution) AS res FROM items GROUP BY kind, title ORDER BY bytes DESC LIMIT ?"),
+            "MAX(height) AS max_height FROM items GROUP BY kind, title ORDER BY bytes DESC LIMIT ?"),
             (limit,),
         ),
         (
             f"Top {limit} Largest Shows",
             "bold yellow",
             ("SELECT title, COUNT(*) AS eps, SUM(size_bytes) AS bytes, "
-            "MAX(resolution) AS res FROM items WHERE kind = 'tv' GROUP BY title ORDER BY bytes DESC LIMIT ?"),
+            "MAX(height) AS max_height FROM items WHERE kind = 'tv' GROUP BY title ORDER BY bytes DESC LIMIT ?"),
             (limit,),
         ),
         (
@@ -133,11 +133,11 @@ def render_inventory_summary(conn: sqlite3.Connection, console: Console, *, limi
         table.add_row("", f"[{style}]{heading}[/{style}]", "", "", "")
         for row in conn.execute(sql, params).fetchall():
             if heading.endswith("Overall"):
-                kind, title, files, b, res = row
-                table.add_row(str(kind), str(title), str(files), format_bytes(b), str(res))
+                kind, title, files, b, max_height = row
+                table.add_row(str(kind), str(title), str(files), format_bytes(b), _resolution_label(max_height))
             elif heading.endswith("Shows"):
-                title, eps, b, res = row
-                table.add_row("tv", str(title), str(eps), format_bytes(b), str(res))
+                title, eps, b, max_height = row
+                table.add_row("tv", str(title), str(eps), format_bytes(b), _resolution_label(max_height))
             elif heading.endswith("Movies"):
                 title, b, res, codec = row
                 table.add_row("movie", str(title), "1", format_bytes(b), f"{res} {codec}".strip())

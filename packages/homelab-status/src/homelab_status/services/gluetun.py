@@ -124,6 +124,17 @@ def _parse_ipinfo(data: dict[str, Any] | str) -> IpDetails:
     )
 
 
+def _parse_cloudflare_trace(output: str) -> IpDetails | None:
+    """Extract the live egress IP and country from Cloudflare's trace response."""
+    values = dict(
+        line.split("=", 1) for line in output.splitlines() if "=" in line
+    )
+    ip = values.get("ip", "").strip()
+    if not ip:
+        return None
+    return IpDetails(ip=ip, country=values.get("loc", "NL").strip() or "NL", org="ProtonVPN")
+
+
 async def _fetch_host_ip(ctx: StatusContext | None = None) -> IpDetails | None:
     if ctx and not ctx.no_docker:
         for cname in (ContainerName.CADDY, ContainerName.GLANCE):
@@ -140,7 +151,9 @@ async def _fetch_host_ip(ctx: StatusContext | None = None) -> IpDetails | None:
     return None
 
 
-async def _fetch_gluetun_ip(ctx: StatusContext, container: str) -> IpDetails | None:
+async def _fetch_gluetun_ip(
+    ctx: StatusContext, container: str, *, include_cloudflare: bool = True
+) -> IpDetails | None:
     """Query external egress IP directly from inside Gluetun container (anti-stale-cache)."""
     # 1. Primary: Live network egress query through the container's network stack
     for cmd in ("wget -qO- -T 3 https://ipinfo.io/json", "curl -s -m 3 https://ipinfo.io/json"):
@@ -149,17 +162,11 @@ async def _fetch_gluetun_ip(ctx: StatusContext, container: str) -> IpDetails | N
             return _parse_ipinfo(out)
 
     # 2. Secondary live query: 1.1.1.1/cdn-cgi/trace
+    if not include_cloudflare:
+        return None
     code, trace_out = await ctx.exec_container(container, "wget -T 3 -qO- https://1.1.1.1/cdn-cgi/trace")
-    if code == 0 and "ip=" in trace_out:
-        trace_ip = ""
-        trace_loc = ""
-        for line in trace_out.splitlines():
-            if line.startswith("ip="):
-                trace_ip = line.split("=", 1)[1].strip()
-            elif line.startswith("loc="):
-                trace_loc = line.split("=", 1)[1].strip()
-        if trace_ip:
-            return IpDetails(ip=trace_ip, country=trace_loc or "NL", org="ProtonVPN")
+    if code == 0:
+        return _parse_cloudflare_trace(trace_out)
 
     return None
 
@@ -216,7 +223,13 @@ async def _gather_vpn_raw_data(ctx: StatusContext) -> VpnRawData:
             raw.host_ip = await _fetch_host_ip(ctx)
 
         async def fetch_vpn() -> None:
-            raw.vpn_ip = await _fetch_gluetun_ip(ctx, ContainerName.GLUETUN)
+            # The trace request below is already required for DNS leak checks and
+            # also reports the live VPN egress IP. Reuse it on the healthy path.
+            await trace_complete.wait()
+            if raw.vpn_ip is None:
+                raw.vpn_ip = await _fetch_gluetun_ip(
+                    ctx, ContainerName.GLUETUN, include_cloudflare=False
+                )
 
         async def exec_gluetun_local() -> None:
             batch_cmd = (
@@ -243,6 +256,8 @@ async def _gather_vpn_raw_data(ctx: StatusContext) -> VpnRawData:
             _, raw.trace_raw = await ctx.exec_container(
                 ContainerName.GLUETUN, "wget -T 3 -qO- https://1.1.1.1/cdn-cgi/trace"
             )
+            raw.vpn_ip = _parse_cloudflare_trace(raw.trace_raw)
+            trace_complete.set()
 
         async def exec_dns_whoami() -> None:
             _, raw.dns_whoami_raw = await ctx.exec_container(ContainerName.GLUETUN, "nslookup whoami.akamai.net")
@@ -263,6 +278,7 @@ async def _gather_vpn_raw_data(ctx: StatusContext) -> VpnRawData:
             raw.qbt_transfer_raw = _extract_section(out, "TRANSFER")
             raw.qbt_transfer_code = code if code != 0 else (0 if raw.qbt_transfer_raw.startswith("{") else 1)
 
+        trace_complete = anyio.Event()
         tg.start_soon(fetch_host)
         tg.start_soon(fetch_vpn)
         tg.start_soon(exec_gluetun_local)

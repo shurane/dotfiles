@@ -52,13 +52,18 @@ def test_select_jellyfin_user_id_rejects_multiple_unmatched_users() -> None:
             select_jellyfin_user_id(db, auth())
 
 
-def test_upsert_jellyfin_admin_permissions_replaces_existing_rows() -> None:
+@pytest.mark.parametrize("with_guid_columns", [True, False])
+def test_upsert_jellyfin_admin_permissions_preserves_preferences(
+    with_guid_columns: bool,
+) -> None:
+    permission_guid = "Permission_Permissions_Guid text," if with_guid_columns else ""
+    preference_guid = "Preference_Preferences_Guid text," if with_guid_columns else ""
     with sqlite3.connect(":memory:") as db:
         db.execute(
-            """
+            f"""
             create table Permissions (
                 Kind integer,
-                Permission_Permissions_Guid text,
+                {permission_guid}
                 RowVersion integer,
                 UserId text,
                 Value integer
@@ -66,10 +71,10 @@ def test_upsert_jellyfin_admin_permissions_replaces_existing_rows() -> None:
             """
         )
         db.execute(
-            """
+            f"""
             create table Preferences (
                 Kind integer,
-                Preference_Preferences_Guid text,
+                {preference_guid}
                 RowVersion integer,
                 UserId text,
                 Value text
@@ -77,14 +82,19 @@ def test_upsert_jellyfin_admin_permissions_replaces_existing_rows() -> None:
             """
         )
         db.execute("insert into Permissions (Kind, UserId, Value) values (99, 'abc', 0)")
-        db.execute("insert into Preferences (Kind, UserId, Value) values (99, 'abc', 'old')")
+        db.execute("insert into Preferences (Kind, UserId, Value) values (3, 'abc', 'en-US')")
+        db.execute("insert into Preferences (Kind, UserId, Value) values (99, 'abc', 'custom')")
 
+        upsert_jellyfin_admin_permissions(db, "abc")
         upsert_jellyfin_admin_permissions(db, "abc")
 
         permission_count = db.execute("select count(*) from Permissions where UserId = 'abc'").fetchone()[0]
         preference_count = db.execute("select count(*) from Preferences where UserId = 'abc'").fetchone()[0]
         stale_count = db.execute("select count(*) from Permissions where Kind = 99").fetchone()[0]
+        preferences = dict(db.execute("select Kind, Value from Preferences where UserId = 'abc'"))
 
     assert permission_count == 24
-    assert preference_count == 13
+    assert preference_count == 14
     assert stale_count == 0
+    assert preferences[3] == "en-US"
+    assert preferences[99] == "custom"

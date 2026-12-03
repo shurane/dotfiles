@@ -1,29 +1,40 @@
 #!/usr/bin/env python3
+import importlib
+import logging
 import os
 import secrets
 import sys
 from datetime import date, timedelta
 from pathlib import Path
 
-
 CRONJOB = Path("/home/withings-sync/cronjob")
 ENTRYPOINT = "/home/withings-sync/entrypoint.py"
 SUPERCRONIC = "/usr/bin/supercronic"
-WITHINGS_SYNC = "/home/withings-sync/.venv/bin/withings-sync"
+VENV_PYTHON = "/home/withings-sync/.venv/bin/python"
+logger = logging.getLogger("homelab.withings_sync")
 
 
 def run_sync() -> None:
+    os.execv(VENV_PYTHON, [VENV_PYTHON, ENTRYPOINT, "sync-internal"])
+
+
+def run_sync_internal() -> None:
     fromdate = (date.today() - timedelta(days=2)).isoformat()
-    os.execv(
-        WITHINGS_SYNC,
-        [
-            "withings-sync",
-            "--config-folder",
-            "/config",
-            "--fromdate",
-            fromdate,
-        ],
-    )
+    sys.argv = [
+        "withings-sync",
+        "--config-folder",
+        "/config",
+        "--fromdate",
+        fromdate,
+    ]
+    sync_module = importlib.import_module("withings_sync.sync")
+    instrument_sync_module = importlib.import_module(
+        "sync_metrics"
+    ).instrument_sync_module
+
+    metrics = instrument_sync_module(sync_module)
+    sync_module.main()
+    logger.info(metrics.log_line())
 
 
 def run_cron() -> None:
@@ -36,11 +47,13 @@ def run_cron() -> None:
 
 def main() -> None:
     if len(sys.argv) != 2:
-        raise ValueError("expected exactly one mode: cron or sync")
+        raise ValueError("expected exactly one mode: cron, sync, or sync-internal")
 
     mode = sys.argv[1]
     if mode == "sync":
         run_sync()
+    elif mode == "sync-internal":
+        run_sync_internal()
     elif mode == "cron":
         run_cron()
     else:
