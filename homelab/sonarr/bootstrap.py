@@ -414,8 +414,9 @@ def reconcile_sonarr_naming(client: httpx.Client, *, dry_run: bool) -> StepResul
             "renameEpisodes": True,
             "seriesFolderFormat": "{Series TitleYear}",
             "seasonFolderFormat": "Season {season:00}",
+            "specialsFolderFormat": "Season 00",
         },
-        ok_summary="Standard episode format active with '{Series TitleYear}/Season {season:00}'",
+        ok_summary="Standard episode format active with '{Series TitleYear}/Season {season:00}' (Specials='Season 00')",
     )
     return _reconcile_config(client, spec, dry_run=dry_run)
 
@@ -780,6 +781,7 @@ class _FakeServarrServer:
                 "renameEpisodes": False,
                 "seriesFolderFormat": "{Series Title}",
                 "seasonFolderFormat": "Season {season}",
+                "specialsFolderFormat": "Specials",
                 "standardEpisodeFormat": "{Series Title} - S{season:00}E{episode:00} - {Episode Title}",
             },
             "/api/v3/config/indexer": {"rssSyncInterval": 15},
@@ -931,6 +933,7 @@ class TestBootstrapArr(unittest.TestCase):
         assert server.lists["/api/v3/rootfolder"][0]["path"] == cfg.tv_root_folder
         assert server.configs["/api/v3/config/naming"]["seriesFolderFormat"] == "{Series TitleYear}"
         assert server.configs["/api/v3/config/naming"]["seasonFolderFormat"] == "Season {season:00}"
+        assert server.configs["/api/v3/config/naming"]["specialsFolderFormat"] == "Season 00"
         assert server.configs["/api/v3/config/naming"]["renameEpisodes"] is True
         assert len(server.commands) == 1
 
