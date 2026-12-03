@@ -30,6 +30,7 @@ class MediaConfig(BaseModel):
     jellyfin_url: str = Field(default="https://jellyfin.009973.xyz")
     jellyfin_api_key: str = Field(default="")
     tmdb_api_key: str = Field(default="")
+    tvdb_api_key: str = Field(default="")
     tmdb_read_token: str = Field(default="")
 
     @property
@@ -102,6 +103,7 @@ def load_config(env_path: Path | None = None) -> MediaConfig:
         jellyfin_url=jf_url,
         jellyfin_api_key=_get("JELLYFIN_API_KEY", ""),
         tmdb_api_key=_get("TMDB_API_KEY", ""),
+        tvdb_api_key=_get("TVDB_API_KEY", ""),
         tmdb_read_token=_get("TMDB_READ_TOKEN", ""),
     )
 

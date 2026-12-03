@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 from homelab_media.clients.jellyfin import JellyfinClient
 from homelab_media.clients.qbittorrent import QBittorrentClient
 from homelab_media.clients.tmdb import TmdbClient
+from homelab_media.clients.tvdb import TvdbClient
 from homelab_media.models import MediaKind
 
 
@@ -246,3 +249,119 @@ def test_jellyfin_probe_missing_media_info(monkeypatch) -> None:
     _updated, probed = jf.reconcile_library()
     assert probed == 1
     assert probed_ids == ["missing-1"]
+
+
+def test_tvdb_get_season_episodes(monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v4/login":
+            return httpx.Response(200, json={"data": {"token": "jwt-token"}})
+        if request.url.path == "/v4/series/376098/episodes/default":
+            assert request.headers["Authorization"] == "Bearer jwt-token"
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "episodes": [
+                            {
+                                "seasonNumber": 1,
+                                "number": 3,
+                                "name": "OutKast",
+                                "overview": "Episode 3 overview",
+                                "image": "https://artworks.thetvdb.com/ep3.jpg",
+                            }
+                        ]
+                    },
+                    "links": {"next": None},
+                },
+            )
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    tvdb = TvdbClient(api_key="test-key")
+    eps = tvdb.get_season_episodes(376098, 1)
+    assert eps == {
+        3: {
+            "episode_number": 3,
+            "name": "OutKast",
+            "overview": "Episode 3 overview",
+            "image_url": "https://artworks.thetvdb.com/ep3.jpg",
+        }
+    }
+
+
+def test_tvdb_get_season_episodes_no_key() -> None:
+    assert TvdbClient(api_key="").get_season_episodes(376098, 1) == {}
+
+
+def test_jellyfin_reconcile_falls_back_to_tvdb(monkeypatch) -> None:
+    posted: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/Items" and request.url.params.get("IncludeItemTypes") == "Series,Movie":
+            return httpx.Response(
+                200,
+                json={
+                    "Items": [
+                        {
+                            "Id": "series-1",
+                            "Name": "Lanterns",
+                            "Type": "Series",
+                            "ProviderIds": {"Tmdb": "165308", "Tvdb": "376098"},
+                            "ImageTags": {"Primary": "tag"},
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/Items":
+            return httpx.Response(
+                200,
+                json={
+                    "Items": [
+                        {
+                            "Id": "ep-3",
+                            "Name": "S01E03",
+                            "Type": "Episode",
+                            "SeriesId": "series-1",
+                            "SeriesName": "Lanterns",
+                            "ParentIndexNumber": None,
+                            "IndexNumber": None,
+                            "MediaSources": [{"MediaStreams": [{"Type": "Video"}]}],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/Users":
+            return httpx.Response(200, json=[{"Id": "user-1"}])
+        if request.url.path == "/Users/user-1/Items/ep-3":
+            return httpx.Response(200, json={"Id": "ep-3", "Name": "S01E03"})
+        if request.url.path == "/Items/ep-3" and request.method == "POST":
+            posted.append(json.loads(request.content))
+            return httpx.Response(204)
+        if request.url.path == "/Items/ep-3/RemoteImages/Download":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    class _EmptyTmdb(TmdbClient):
+        def get_season_episodes(self, tmdb_id: int, season_num: int) -> dict[int, dict[str, object]]:
+            return {}
+
+    class _StubTvdb(TvdbClient):
+        def get_season_episodes(self, tvdb_id: int, season_num: int) -> dict[int, dict[str, object]]:
+            return {3: {"episode_number": 3, "name": "OutKast", "overview": "Ep 3", "image_url": ""}}
+
+    jf = JellyfinClient("https://jf.local", "secret-token")
+    updated, _probed = jf.reconcile_library(tmdb_client=_EmptyTmdb(api_key="tmdb-key"), tvdb_client=_StubTvdb())
+    assert updated == ["Lanterns"]
+    assert posted == [{"Id": "ep-3", "Name": "OutKast", "Overview": "Ep 3", "ParentIndexNumber": 1, "IndexNumber": 3}]

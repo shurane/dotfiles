@@ -185,11 +185,10 @@ class TmdbClient:
         if not self.is_configured or not tmdb_id:
             return {}
         params = {"api_key": self.api_key} if not self.read_token and self.api_key else {}
-        try:
-            with self._lock:
-                client = self._get_client()
-            resp = client.get(f"/tv/{tmdb_id}/season/{season_num}", params=params)
-            resp.raise_for_status()
-            return {int(e["episode_number"]): e for e in (resp.json().get("episodes") or [])}
-        except (httpx.HTTPError, ValueError):
+        with self._lock:
+            client = self._get_client()
+        resp = client.get(f"/tv/{tmdb_id}/season/{season_num}", params=params)
+        if resp.status_code == 404:
             return {}
+        resp.raise_for_status()
+        return {int(e["episode_number"]): e for e in (resp.json().get("episodes") or [])}

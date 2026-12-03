@@ -11,6 +11,7 @@ from rich.console import Console
 
 from homelab_media.clients.jellyfin import JellyfinClient
 from homelab_media.clients.tmdb import TmdbClient
+from homelab_media.clients.tvdb import TvdbClient
 from homelab_media.config import MediaConfig, is_local_target, load_config
 from homelab_media.executor import execute_sync
 from homelab_media.inventory import build_inventory_db, render_inventory_summary, run_sql_query
@@ -120,6 +121,15 @@ def plan(
         typer.echo(report.model_dump_json(indent=2))
         return
     render_gap_report(report, console=console, verbose=verbose)
+    if not offline and config.jellyfin_api_key:
+        unpopulated = JellyfinClient(config.jellyfin_url, config.jellyfin_api_key).find_unpopulated_episodes()
+        if unpopulated:
+            total = sum(unpopulated.values())
+            shows = ", ".join(f"{name} ({cnt})" for name, cnt in sorted(unpopulated.items()))
+            console.print(
+                f"[yellow]Jellyfin: {total} episode(s) missing metadata ({shows}); "
+                "run `media refresh --tmdb-fill`[/yellow]"
+            )
 
 
 @app.command()
@@ -157,8 +167,9 @@ def sync(
         console.print(f"[{style}]{msg}[/{style}]")
         if ok:
             tmdb = TmdbClient(api_key=config.tmdb_api_key, read_token=config.tmdb_read_token) if tmdb_fill else None
+            tvdb = TvdbClient(api_key=config.tvdb_api_key) if (tmdb_fill and config.tvdb_api_key) else None
             try:
-                updated, probed = jf.reconcile_library(tmdb_client=tmdb)
+                updated, probed = jf.reconcile_library(tmdb_client=tmdb, tvdb_client=tvdb)
             finally:
                 if tmdb is not None:
                     tmdb.close()
@@ -188,8 +199,9 @@ def refresh(
     if not ok:
         raise typer.Exit(code=1)
     tmdb = TmdbClient(api_key=config.tmdb_api_key, read_token=config.tmdb_read_token) if tmdb_fill else None
+    tvdb = TvdbClient(api_key=config.tvdb_api_key) if (tmdb_fill and config.tvdb_api_key) else None
     try:
-        updated, probed = jf.reconcile_library(tmdb_client=tmdb)
+        updated, probed = jf.reconcile_library(tmdb_client=tmdb, tvdb_client=tvdb)
     finally:
         if tmdb is not None:
             tmdb.close()
