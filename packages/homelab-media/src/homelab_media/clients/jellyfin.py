@@ -277,8 +277,10 @@ class JellyfinClient:
             if item.get("Type") != "Episode":
                 continue
             name = str(item.get("Name") or "")
-            missing_nums = not isinstance(item.get("ParentIndexNumber"), int) or not isinstance(
-                item.get("IndexNumber"), int
+            missing_nums = (
+                not isinstance(item.get("ParentIndexNumber"), int)
+                or not isinstance(item.get("IndexNumber"), int)
+                or not item.get("SeriesId")
             )
             if _RAW_EP_NAME_RE.match(name) or missing_nums:
                 series = str(item.get("SeriesName") or item.get("SeriesId") or "Unknown")

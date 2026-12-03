@@ -22,20 +22,31 @@ docker compose up -d --remove-orphans
 
 ### 3. Auth Bootstrap
 
-Manages and bootstraps authenticated credentials across services (qBittorrent, Qui, Arcane, Jellyfin, BookOrbit).
+Manages and bootstraps authenticated credentials across services (qBittorrent, Qui, Arcane, Jellyfin, BookOrbit, Sonarr, Prowlarr).
 Defaults to dry-run verification; pass `--apply` to commit credentials:
 
 ```bash
 # Direct CLI (installed via uv tool) or via packages/ workspace:
 auth                                          # Dry-run verification across all services
 auth --apply                                  # Commit credentials
-auth --apply --services jellyfin
+auth --apply --services jellyfin,sonarr,prowlarr
 
 # Or run via packages/ workspace:
 uv run --project ../packages auth             # From homelab/
 ```
 
 `HOSTNAME_BASE` is the canonical local domain (e.g. `example.com`).
+
+### 3b. Sonarr + Prowlarr Inter-Service Bootstrap
+
+Wires Sonarr and Prowlarr together (root folder, hardlinks, `Season {season:00}` naming, RSS interval, qBittorrent download client, Jellyfin Connect, Prowlarr → Sonarr sync, and baseline `Nyaa.si` indexer) after checking upstream preconditions:
+
+```bash
+./sonarr/bootstrap.py                         # Dry-run preview + precondition check
+./sonarr/bootstrap.py --apply                 # Apply wiring via REST APIs
+```
+
+Optional flags: `--info` (diagnostics), `--test` (run test suite).
 
 ### 4. Health & Status Checks
 

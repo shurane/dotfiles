@@ -18,6 +18,8 @@ AUTH_SERVICES = (
     Service.ARCANE,
     Service.JELLYFIN,
     Service.BOOKORBIT,
+    Service.SONARR,
+    Service.PROWLARR,
 )
 
 SERVICE_NAMES = tuple(service.value for service in AUTH_SERVICES)

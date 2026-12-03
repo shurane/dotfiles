@@ -302,7 +302,7 @@ def test_homelab_config_validation() -> None:
 
 
 def test_container_name_enum() -> None:
-    assert len(ContainerName) == 12
+    assert len(ContainerName) == 14
     for member in ContainerName:
         assert member.value.startswith("homelab-")
         assert member.value.endswith("-1")

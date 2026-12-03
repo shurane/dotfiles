@@ -32,6 +32,16 @@ def test_service_catalog() -> None:
     assert meta_str is not None
     assert meta_str.default_port == 8096
 
+    meta_sonarr = get_service_meta(Service.SONARR)
+    assert meta_sonarr is not None
+    assert meta_sonarr.default_port == 8989
+    assert meta_sonarr.health_path == "/ping"
+
+    meta_prowlarr = get_service_meta(Service.PROWLARR)
+    assert meta_prowlarr is not None
+    assert meta_prowlarr.default_port == 9696
+    assert meta_prowlarr.health_path == "/ping"
+
     assert get_service_meta("invalid-service") is None
 
 

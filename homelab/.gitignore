@@ -11,6 +11,8 @@
 /jellyfin/config/
 /qbittorrent/config/
 /qui/config/
+/sonarr/config/
+/prowlarr/config/
 /qbittorrent/wireguard.conf
 *.orig
 /withings-sync/.env

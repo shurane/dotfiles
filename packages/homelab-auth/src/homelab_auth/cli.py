@@ -11,6 +11,12 @@ from homelab_auth.common import build_options, format_path, load_env
 from homelab_auth.config import HOMELAB_ENV
 from homelab_auth.models import SERVICE_NAMES, BootstrapOptions, HomelabAuth, Service
 from homelab_auth.services.arcane import apply_and_verify_arcane, check_arcane
+from homelab_auth.services.arr import (
+    apply_and_verify_prowlarr,
+    apply_and_verify_sonarr,
+    check_prowlarr,
+    check_sonarr,
+)
 from homelab_auth.services.bookorbit import apply_and_verify_bookorbit, check_bookorbit
 from homelab_auth.services.jellyfin import apply_and_verify_jellyfin, check_jellyfin
 from homelab_auth.services.qbittorrent import apply_and_verify_qbittorrent, check_qbittorrent
@@ -44,6 +50,8 @@ def check_task_definitions(auth: HomelabAuth) -> dict[Service, tuple[str, CheckT
         Service.ARCANE: ("Arcane", lambda: check_arcane(auth)),
         Service.JELLYFIN: ("Jellyfin", lambda: check_jellyfin(auth)),
         Service.BOOKORBIT: ("BookOrbit", lambda: check_bookorbit(auth)),
+        Service.SONARR: ("Sonarr", lambda: check_sonarr(auth)),
+        Service.PROWLARR: ("Prowlarr", lambda: check_prowlarr(auth)),
     }
 
 
@@ -72,6 +80,8 @@ def task_definitions(auth: HomelabAuth, options: BootstrapOptions) -> dict[Servi
         Service.ARCANE: ("Arcane", lambda: apply_and_verify_arcane(auth)),
         Service.JELLYFIN: ("Jellyfin", lambda: apply_and_verify_jellyfin(auth, options)),
         Service.BOOKORBIT: ("BookOrbit", lambda: apply_and_verify_bookorbit(auth)),
+        Service.SONARR: ("Sonarr", lambda: apply_and_verify_sonarr(auth)),
+        Service.PROWLARR: ("Prowlarr", lambda: apply_and_verify_prowlarr(auth)),
     }
 
 
