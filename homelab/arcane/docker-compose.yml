@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      APP_URL: http://arcane.${HOSTNAME_BASE:?err}
+      ARCANE_APP_URL: http://arcane.${HOSTNAME_BASE:?err}
       PUID: "1000"
       PGID: "1000"
     networks:
