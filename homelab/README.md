@@ -61,6 +61,8 @@ status
 status jellyfin      # Intel QuickSync (QSV) transcode benchmark, 512MB cgroup, active streams, media library
 status qbittorrent   # VPN tun0 binding, port alignment, /mnt/mango/torrents rw, swarm speeds, errors
 status samba         # Port 445, SMB auth & empty pw rejection, drive mounts (/dev/sda1 rw), active clients, locks
+status sonarr        # Hardlinks & mount device IDs, root folders, qBittorrent/Prowlarr/Jellyfin wiring, TV catalog
+status prowlarr      # Indexers, backoff status, connected apps (Sonarr fullSync), query & grab telemetry
 status vpn           # ProtonVPN tun0 tunnel, Gluetun kill switch, port forwarding, qBittorrent integration
 
 # Filter services, inspect remote hosts, or export JSON

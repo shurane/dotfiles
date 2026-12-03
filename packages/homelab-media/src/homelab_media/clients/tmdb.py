@@ -9,6 +9,7 @@ from typing import Any, Self
 import httpx
 
 from homelab_media.clients import DEFAULT_HTTP_TIMEOUT as DEFAULT_TIMEOUT
+from homelab_media.clients import get_ssl_context
 from homelab_media.models import MediaKind
 from homelab_media.parser import normalize_title_key, sanitize_folder_name
 
@@ -73,6 +74,7 @@ class TmdbClient:
                 headers=headers,
                 timeout=self.timeout,
                 transport=self._transport,
+                verify=get_ssl_context(),
             )
         return self._client
 

@@ -147,3 +147,11 @@ def test_wait_for_http_with_predicate() -> None:
     mock_client.get.assert_called_once_with("http://localhost:3552/api/health")
 
 
+def test_homelab_core_lazy_docker_exports() -> None:
+    import homelab_core  # noqa: PLC0415
+
+    assert callable(homelab_core.get_docker_client)
+    with pytest.raises(AttributeError):
+        _ = homelab_core.nonexistent_attr
+
+

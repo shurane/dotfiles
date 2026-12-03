@@ -160,3 +160,39 @@ def test_verify_arr_raises_when_rejected(auth: HomelabAuth) -> None:
         pytest.raises(RuntimeError, match="Prowlarr rejected centralized credentials"),
     ):
         verify_arr(PROWLARR_TARGET, auth, base_url="https://prowlarr.example.com")
+
+
+def test_read_arr_api_key_invalid_utf8(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.xml"
+    cfg.write_bytes(b"\xff\xfe")
+    assert read_arr_api_key(cfg) is None
+
+
+def test_apply_arr_raises_on_non_dict_host_config(
+    tmp_path: Path, auth: HomelabAuth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sonarr_cfg_dir = tmp_path / "sonarr" / "config"
+    sonarr_cfg_dir.mkdir(parents=True)
+    (sonarr_cfg_dir / "config.xml").write_text("<Config><ApiKey>secret-api-key</ApiKey></Config>", encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ping":
+            return httpx.Response(200, json={"status": "OK"})
+        if request.url.path == "/api/v3/config/host" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr("homelab_auth.services.arr.ROOT", tmp_path)
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    with (
+        patch("homelab_auth.services.arr.ensure_state_dir"),
+        patch("homelab_auth.services.arr.compose_up"),
+        pytest.raises(RuntimeError, match="Unexpected non-object /config/host response"),
+    ):
+        apply_arr(SONARR_TARGET, auth, base_url="https://sonarr.example.com")

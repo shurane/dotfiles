@@ -2,16 +2,9 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from homelab_core.db import wait_for_sqlite_table
-from homelab_core.docker import (
-    compose_stop,
-    compose_up,
-    exec_container,
-    get_compose_container,
-    get_docker_client,
-    list_compose_containers,
-    require_docker_client,
-)
 from homelab_core.env import (
     ensure_state_dir,
     find_homelab_env,
@@ -52,6 +45,38 @@ from homelab_core.services import (
     resolve_service_url,
     wait_for_http,
 )
+
+if TYPE_CHECKING:
+    from homelab_core.docker import (
+        compose_stop,
+        compose_up,
+        exec_container,
+        get_compose_container,
+        get_docker_client,
+        list_compose_containers,
+        require_docker_client,
+    )
+
+_DOCKER_EXPORTS = frozenset(
+    {
+        "compose_stop",
+        "compose_up",
+        "exec_container",
+        "get_compose_container",
+        "get_docker_client",
+        "list_compose_containers",
+        "require_docker_client",
+    }
+)
+
+
+def __getattr__(name: str) -> object:
+    if name in _DOCKER_EXPORTS:
+        import homelab_core.docker as _docker_mod  # noqa: PLC0415
+
+        return getattr(_docker_mod, name)
+    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+
 
 __all__ = [
     "SERVICE_CATALOG",

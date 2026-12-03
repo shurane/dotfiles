@@ -45,6 +45,8 @@ def test_registry_contains_all_services() -> None:
         "glance",
         "withings-sync",
         "postgres",
+        "sonarr",
+        "prowlarr",
     }
     assert set(CHECK_REGISTRY.keys()) == expected
 

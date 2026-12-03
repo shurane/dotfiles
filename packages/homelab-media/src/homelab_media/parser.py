@@ -9,11 +9,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
-from guessit import guessit  # type: ignore[import-untyped]
+    from collections.abc import Callable, Iterable
 
 from homelab_media.models import MediaKind, PathTraversalSecurityError, ReasonCode
+
+_guessit_fn: Callable[[str, dict[str, str]], Any] | None = None
+
+
+def _get_guessit() -> Callable[[str, dict[str, str]], Any]:
+    global _guessit_fn
+    if _guessit_fn is None:
+        from guessit import guessit as _g  # noqa: PLC0415
+
+        _guessit_fn = _g
+    return _guessit_fn
 
 FOLDER_YEAR_RE = re.compile(r"^(?P<title>.+?)\s*\((?P<year>\d{4})\)$")
 CD_DISC_RE = re.compile(r"(?:^|[._\-\s])(cd|disc|disk)[._\-\s]?(\d+)(?:$|[._\-\s])", re.IGNORECASE)
@@ -123,7 +132,7 @@ def _smart_title_case(title: str) -> str:
 
 def _guess_metadata(input_str: str, media_type: str) -> dict[str, Any]:
     """Run guessit with explicit media type ('movie' or 'episode')."""
-    result = dict(guessit(input_str, {"type": media_type}))
+    result = dict(_get_guessit()(input_str, {"type": media_type}))
     rg = result.get("release_group")
     title = result.get("title")
     if isinstance(rg, str) and isinstance(title, str) and rg and title:

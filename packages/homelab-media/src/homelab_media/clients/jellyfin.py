@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import httpx
 from homelab_core.services import make_jellyfin_auth_headers
 
-from homelab_media.clients import DEFAULT_HTTP_TIMEOUT
+from homelab_media.clients import DEFAULT_HTTP_TIMEOUT, get_ssl_context
 
 if TYPE_CHECKING:
     from homelab_media.clients.tmdb import TmdbClient
@@ -131,7 +131,7 @@ class JellyfinClient:
 
         url = f"{self.base_url}/Library/Refresh"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(timeout=self.timeout, verify=get_ssl_context()) as client:
                 resp = client.post(url, headers=self._headers())
                 resp.raise_for_status()
         except httpx.HTTPError as exc:
@@ -153,7 +153,12 @@ class JellyfinClient:
             resp.raise_for_status()
             return list(resp.json().get("Items", []))
 
-        with httpx.Client(base_url=self.base_url, headers=self._headers(), timeout=_APPLY_TIMEOUT) as new_client:
+        with httpx.Client(
+            base_url=self.base_url,
+            headers=self._headers(),
+            timeout=_APPLY_TIMEOUT,
+            verify=get_ssl_context(),
+        ) as new_client:
             resp = new_client.get("/Items", params=params)
             resp.raise_for_status()
             return list(resp.json().get("Items", []))
@@ -318,7 +323,12 @@ class JellyfinClient:
         if not self.api_key:
             return {}
         try:
-            with httpx.Client(base_url=self.base_url, headers=self._headers(), timeout=self.timeout) as client:
+            with httpx.Client(
+                base_url=self.base_url,
+                headers=self._headers(),
+                timeout=self.timeout,
+                verify=get_ssl_context(),
+            ) as client:
                 resp = client.get(
                     "/Items",
                     params={
@@ -360,7 +370,12 @@ class JellyfinClient:
             return [], 0
 
         updated: list[str] = []
-        with httpx.Client(base_url=self.base_url, headers=self._headers(), timeout=_APPLY_TIMEOUT) as client:
+        with httpx.Client(
+            base_url=self.base_url,
+            headers=self._headers(),
+            timeout=_APPLY_TIMEOUT,
+            verify=get_ssl_context(),
+        ) as client:
             try:
                 resp = client.get(
                     "/Items",

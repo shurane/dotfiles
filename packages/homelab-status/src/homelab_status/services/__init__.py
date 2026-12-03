@@ -12,10 +12,12 @@ from .glance import check_glance
 from .gluetun import check_gluetun
 from .jellyfin import check_jellyfin
 from .postgres import check_postgres
+from .prowlarr import check_prowlarr
 from .qbittorrent import check_qbittorrent
 from .qui import check_qui
 from .retroarch import check_retroarch
 from .samba import check_samba
+from .sonarr import check_sonarr
 from .withings_sync import check_withings_sync
 
 if TYPE_CHECKING:
@@ -36,6 +38,8 @@ CHECK_REGISTRY: dict[str, CheckFn] = {
     "glance": check_glance,
     "withings-sync": check_withings_sync,
     "postgres": check_postgres,
+    "sonarr": check_sonarr,
+    "prowlarr": check_prowlarr,
 }
 
 __all__ = [
@@ -47,9 +51,11 @@ __all__ = [
     "check_gluetun",
     "check_jellyfin",
     "check_postgres",
+    "check_prowlarr",
     "check_qbittorrent",
     "check_qui",
     "check_retroarch",
     "check_samba",
+    "check_sonarr",
     "check_withings_sync",
 ]

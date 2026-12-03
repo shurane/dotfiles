@@ -24,8 +24,10 @@ from rich.tree import Tree
 from whenever import SYSTEM_TZ, Instant, ZonedDateTime
 
 from homelab_status.commands.jellyfin import jellyfin_command
+from homelab_status.commands.prowlarr import prowlarr_command
 from homelab_status.commands.qbittorrent import qbittorrent_command
 from homelab_status.commands.samba import samba_command
+from homelab_status.commands.sonarr import sonarr_command
 from homelab_status.commands.vpn import vpn_command
 from homelab_status.common import format_connection_badge
 from homelab_status.config import format_size, render_sparkbar
@@ -382,6 +384,16 @@ app.command(
     "samba",
     help="Deep inspection of Samba container, port 445 connectivity, authenticated SMB, drive mounts, and locks.",
 )(samba_command)
+
+app.command(
+    "sonarr",
+    help="Deep inspection of Sonarr container, hardlink filesystem, root folders, wiring, and TV catalog.",
+)(sonarr_command)
+
+app.command(
+    "prowlarr",
+    help="Deep inspection of Prowlarr container, indexers, backoff status, connected apps, and query stats.",
+)(prowlarr_command)
 
 
 if __name__ == "__main__":

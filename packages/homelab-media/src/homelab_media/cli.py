@@ -12,11 +12,7 @@ import typer
 from rich.console import Console
 
 from homelab_media.clients.jellyfin import JellyfinClient
-from homelab_media.clients.tmdb import TmdbClient
-from homelab_media.clients.tvdb import TvdbClient
 from homelab_media.config import MediaConfig, is_local_target, load_config
-from homelab_media.executor import execute_sync
-from homelab_media.inventory import build_inventory_db, render_inventory_summary, run_sql_query
 from homelab_media.models import ActionType, GapReport, MediaKind, SyncAction
 from homelab_media.parser import resolve_target_with_folder
 from homelab_media.remote import dispatch_remote
@@ -124,6 +120,9 @@ def _refresh_and_reconcile_jellyfin(
             raise typer.Exit(code=1)
         return
 
+    from homelab_media.clients.tmdb import TmdbClient  # noqa: PLC0415
+    from homelab_media.clients.tvdb import TvdbClient  # noqa: PLC0415
+
     with contextlib.ExitStack() as stack:
         tmdb = (
             stack.enter_context(TmdbClient(api_key=config.tmdb_api_key, read_token=config.tmdb_read_token))
@@ -204,6 +203,8 @@ def sync(
     if resolve:
         actions.extend(_resolve_review_specs(resolve, report, config))
 
+    from homelab_media.executor import execute_sync  # noqa: PLC0415
+
     summary = execute_sync(actions, config, dry_run=not apply)
     render_execution_summary(summary, dry_run=not apply, console=console)
 
@@ -233,6 +234,8 @@ def inventory(
     limit: int = typer.Option(10, "--limit", "-n", help="Number of rows per summary section."),
 ) -> None:
     """Query Jellyfin library sizes and resolutions using an in-memory SQLite DB."""
+    from homelab_media.inventory import build_inventory_db, render_inventory_summary, run_sql_query  # noqa: PLC0415
+
     config = load_config()
     jf = JellyfinClient(config.jellyfin_url, config.jellyfin_api_key)
     items = jf.fetch_inventory_items()

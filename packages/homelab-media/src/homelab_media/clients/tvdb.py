@@ -7,7 +7,7 @@ from typing import Any, Self
 
 import httpx
 
-from homelab_media.clients import DEFAULT_HTTP_TIMEOUT
+from homelab_media.clients import DEFAULT_HTTP_TIMEOUT, get_ssl_context
 
 _TVDB_BASE_URL = "https://api4.thetvdb.com/v4"
 
@@ -56,6 +56,7 @@ class TvdbClient:
                 headers={"Accept": "application/json"},
                 timeout=self.timeout,
                 transport=self._transport,
+                verify=get_ssl_context(),
             )
         return self._client
 

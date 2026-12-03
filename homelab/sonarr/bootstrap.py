@@ -32,7 +32,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, NamedTuple, override
+from typing import Any, NamedTuple, Protocol, override
 
 import httpx
 from rich.console import Console
@@ -132,8 +132,12 @@ def parse_env_file(env_path: Path) -> dict[str, str]:
     """Parse KEY=VALUE pairs from a .env file without external dependencies."""
     if not env_path.exists():
         return {}
+    try:
+        content = env_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}
     result: dict[str, str] = {}
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -152,9 +156,9 @@ def read_xml_api_key(config_xml: Path) -> str | None:
         return None
     try:
         key = (ET.parse(config_xml).getroot().findtext("ApiKey") or "").strip()
-        return key or None
-    except (ET.ParseError, OSError):
+    except (ET.ParseError, OSError, UnicodeDecodeError):
         return None
+    return key or None
 
 
 def resolve_url(service: str, default_port: int, env: dict[str, str]) -> str:
@@ -205,6 +209,26 @@ def load_bootstrap_config(
     )
 
 
+def _json_dict(resp: httpx.Response, endpoint: str) -> dict[str, Any]:
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RuntimeError(f"Unexpected JSON payload from {endpoint}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Unexpected JSON payload from {endpoint}")
+    return data
+
+
+def _json_list(resp: httpx.Response, endpoint: str) -> list[dict[str, Any]]:
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RuntimeError(f"Unexpected JSON payload from {endpoint}") from exc
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise RuntimeError(f"Unexpected JSON payload from {endpoint}")
+    return data
+
+
 def _probe_servarr(client: httpx.Client, spec: _ServarrProbeSpec) -> PreconditionResult:
     if not spec.api_key:
         return PreconditionResult(
@@ -212,13 +236,14 @@ def _probe_servarr(client: httpx.Client, spec: _ServarrProbeSpec) -> Preconditio
             False,
             f"Missing <ApiKey> in {format_path(spec.config_xml)} (start {spec.service_slug} first)",
         )
+    endpoint = f"/api/{spec.api_ver}/system/status"
     try:
-        resp = client.get(f"{spec.base_url}/api/{spec.api_ver}/system/status", headers={"X-Api-Key": spec.api_key})
+        resp = client.get(f"{spec.base_url}{endpoint}", headers={"X-Api-Key": spec.api_key})
         if resp.status_code == 200:
-            ver = resp.json().get("version", "unknown")
+            ver = _json_dict(resp, endpoint).get("version", "unknown")
             return PreconditionResult(spec.label, True, f"Reachable (v{ver}) at {spec.base_url}")
         return PreconditionResult(spec.label, False, f"HTTP {resp.status_code} from {spec.base_url}")
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, RuntimeError) as exc:
         return PreconditionResult(spec.label, False, f"Unreachable ({exc})")
 
 
@@ -271,9 +296,12 @@ def _probe_jellyfin(client: httpx.Client, cfg: ArrBootstrapConfig) -> Preconditi
 def check_preconditions(
     cfg: ArrBootstrapConfig,
     transport: httpx.BaseTransport | None = None,
+    *,
+    client: httpx.Client | None = None,
 ) -> list[PreconditionResult]:
     """Verify Wave 1 & Wave 2 dependencies concurrently before cross-service wiring."""
-    with httpx.Client(timeout=_PROBE_TIMEOUT, transport=transport) as client:
+    with contextlib.ExitStack() as stack:
+        active_client = client or stack.enter_context(httpx.Client(timeout=_PROBE_TIMEOUT, transport=transport))
         sonarr_probe = _ServarrProbeSpec(
             label="Sonarr API",
             service_slug="sonarr",
@@ -291,14 +319,38 @@ def check_preconditions(
             config_xml=cfg.prowlarr_config_xml,
         )
         probes = (
-            lambda: _probe_servarr(client, sonarr_probe),
-            lambda: _probe_servarr(client, prowlarr_probe),
-            lambda: _probe_qbittorrent(client, cfg),
-            lambda: _probe_jellyfin(client, cfg),
+            lambda: _probe_servarr(active_client, sonarr_probe),
+            lambda: _probe_servarr(active_client, prowlarr_probe),
+            lambda: _probe_qbittorrent(active_client, cfg),
+            lambda: _probe_jellyfin(active_client, cfg),
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(probes)) as pool:
             futures = [pool.submit(probe) for probe in probes]
             return [fut.result() for fut in futures]
+
+
+class _ApiClient(Protocol):
+    def get(self, url: str) -> httpx.Response: ...
+    def post(self, url: str, *, json: Any = None) -> httpx.Response: ...
+    def put(self, url: str, *, json: Any = None) -> httpx.Response: ...
+
+
+class _ServarrClient:
+    """Adapter binding a Servarr base URL and API key onto a shared httpx.Client."""
+
+    def __init__(self, client: httpx.Client, base_url: str, api_key: str) -> None:
+        self._client = client
+        self._base_url = base_url.rstrip("/")
+        self._headers = {"X-Api-Key": api_key}
+
+    def get(self, url: str) -> httpx.Response:
+        return self._client.get(f"{self._base_url}{url}", headers=self._headers)
+
+    def post(self, url: str, *, json: Any = None) -> httpx.Response:
+        return self._client.post(f"{self._base_url}{url}", headers=self._headers, json=json)
+
+    def put(self, url: str, *, json: Any = None) -> httpx.Response:
+        return self._client.put(f"{self._base_url}{url}", headers=self._headers, json=json)
 
 
 def _fields_to_map(fields: list[dict[str, Any]]) -> dict[str, Any]:
@@ -321,24 +373,25 @@ def _merge_fields(existing_fields: list[dict[str, Any]], desired: dict[str, Any]
     return updated
 
 
-def _unhealthy_sources(client: httpx.Client, api_ver: str) -> set[str]:
+def _unhealthy_sources(client: _ApiClient, api_ver: str) -> set[str]:
     """Return set of failing health-check source names via read-only GET."""
-    with contextlib.suppress(httpx.HTTPError, ValueError):
-        resp = client.get(f"/api/{api_ver}/health")
+    endpoint = f"/api/{api_ver}/health"
+    with contextlib.suppress(httpx.HTTPError, RuntimeError):
+        resp = client.get(endpoint)
         if resp.status_code == 200:
             return {
                 str(item.get("source", ""))
-                for item in resp.json()
+                for item in _json_list(resp, endpoint)
                 if item.get("type") in {"error", "warning"}
             }
     return set()
 
 
-def _reconcile_config(client: httpx.Client, spec: _ConfigSpec, *, dry_run: bool) -> StepResult:
+def _reconcile_config(client: _ApiClient, spec: _ConfigSpec, *, dry_run: bool) -> StepResult:
     """Idempotently reconcile a Servarr `/config/*` dictionary resource."""
     resp = client.get(spec.endpoint)
     resp.raise_for_status()
-    payload = resp.json()
+    payload = _json_dict(resp, spec.endpoint)
     diffs = [f"{k}: {payload.get(k)!r} -> {v!r}" for k, v in spec.desired.items() if payload.get(k) != v]
     if not diffs:
         return StepResult(spec.step_name, False, spec.ok_summary)
@@ -349,7 +402,7 @@ def _reconcile_config(client: httpx.Client, spec: _ConfigSpec, *, dry_run: bool)
 
 
 def _reconcile_provider(
-    client: httpx.Client,
+    client: _ApiClient,
     spec: _ProviderSpec,
     *,
     unhealthy_sources: set[str],
@@ -358,7 +411,8 @@ def _reconcile_provider(
     """Idempotently upsert a Servarr provider (DownloadClient, Notification, or Application)."""
     resp = client.get(spec.endpoint)
     resp.raise_for_status()
-    existing = next((item for item in resp.json() if item.get("implementation") == spec.implementation), None)
+    items = _json_list(resp, spec.endpoint)
+    existing = next((item for item in items if item.get("implementation") == spec.implementation), None)
 
     if existing is None:
         if not dry_run:
@@ -396,7 +450,7 @@ def _reconcile_provider(
     return StepResult(spec.step_name, True, spec.update_summary)
 
 
-def reconcile_sonarr_media_management(client: httpx.Client, *, dry_run: bool) -> StepResult:
+def reconcile_sonarr_media_management(client: _ApiClient, *, dry_run: bool) -> StepResult:
     spec = _ConfigSpec(
         step_name="Sonarr Hardlinks",
         endpoint="/api/v3/config/mediamanagement",
@@ -406,7 +460,7 @@ def reconcile_sonarr_media_management(client: httpx.Client, *, dry_run: bool) ->
     return _reconcile_config(client, spec, dry_run=dry_run)
 
 
-def reconcile_sonarr_naming(client: httpx.Client, *, dry_run: bool) -> StepResult:
+def reconcile_sonarr_naming(client: _ApiClient, *, dry_run: bool) -> StepResult:
     spec = _ConfigSpec(
         step_name="Sonarr Episode Naming",
         endpoint="/api/v3/config/naming",
@@ -421,19 +475,20 @@ def reconcile_sonarr_naming(client: httpx.Client, *, dry_run: bool) -> StepResul
     return _reconcile_config(client, spec, dry_run=dry_run)
 
 
-def reconcile_sonarr_root_folder(client: httpx.Client, tv_root_folder: str, *, dry_run: bool) -> StepResult:
-    resp = client.get("/api/v3/rootfolder")
+def reconcile_sonarr_root_folder(client: _ApiClient, tv_root_folder: str, *, dry_run: bool) -> StepResult:
+    endpoint = "/api/v3/rootfolder"
+    resp = client.get(endpoint)
     resp.raise_for_status()
-    existing_paths = {str(f.get("path", "")).rstrip("/") for f in resp.json()}
+    existing_paths = {str(f.get("path", "")).rstrip("/") for f in _json_list(resp, endpoint)}
     target = tv_root_folder.rstrip("/")
     if target in existing_paths:
         return StepResult("Sonarr Root Folder", False, f"Root folder '{target}' already configured")
     if not dry_run:
-        client.post("/api/v3/rootfolder", json={"path": target}).raise_for_status()
+        client.post(endpoint, json={"path": target}).raise_for_status()
     return StepResult("Sonarr Root Folder", True, f"Add root folder '{target}'")
 
 
-def reconcile_sonarr_indexer_config(client: httpx.Client, *, dry_run: bool) -> StepResult:
+def reconcile_sonarr_indexer_config(client: _ApiClient, *, dry_run: bool) -> StepResult:
     spec = _ConfigSpec(
         step_name="Sonarr RSS Sync",
         endpoint="/api/v3/config/indexer",
@@ -444,7 +499,7 @@ def reconcile_sonarr_indexer_config(client: httpx.Client, *, dry_run: bool) -> S
 
 
 def reconcile_sonarr_qbittorrent(
-    client: httpx.Client,
+    client: _ApiClient,
     username: str,
     password: str,
     *,
@@ -482,7 +537,7 @@ def reconcile_sonarr_qbittorrent(
 
 
 def reconcile_sonarr_jellyfin(
-    client: httpx.Client,
+    client: _ApiClient,
     jellyfin_api_key: str,
     *,
     unhealthy_sources: set[str] | None = None,
@@ -526,7 +581,7 @@ def reconcile_sonarr_jellyfin(
 
 
 def reconcile_prowlarr_sonarr_app(
-    client: httpx.Client,
+    client: _ApiClient,
     sonarr_api_key: str,
     *,
     unhealthy_sources: set[str] | None = None,
@@ -555,16 +610,21 @@ def reconcile_prowlarr_sonarr_app(
     return _reconcile_provider(client, spec, unhealthy_sources=unhealthy_sources or set(), dry_run=dry_run)
 
 
-def reconcile_prowlarr_nyaa_indexer(client: httpx.Client, *, dry_run: bool) -> StepResult:
-    resp = client.get("/api/v1/indexer")
+def reconcile_prowlarr_nyaa_indexer(client: _ApiClient, *, dry_run: bool) -> StepResult:
+    endpoint = "/api/v1/indexer"
+    resp = client.get(endpoint)
     resp.raise_for_status()
-    if any(i.get("definitionName") == "nyaasi" for i in resp.json()):
+    if any(i.get("definitionName") == "nyaasi" for i in _json_list(resp, endpoint)):
         return StepResult("Prowlarr -> Nyaa.si", False, "Nyaa.si indexer already present in Prowlarr")
 
     if not dry_run:
-        schema_resp = client.get("/api/v1/indexer/schema")
+        schema_endpoint = "/api/v1/indexer/schema"
+        schema_resp = client.get(schema_endpoint)
         schema_resp.raise_for_status()
-        template = next((s for s in schema_resp.json() if s.get("definitionName") == "nyaasi"), None)
+        template = next(
+            (s for s in _json_list(schema_resp, schema_endpoint) if s.get("definitionName") == "nyaasi"),
+            None,
+        )
         if template is None:
             raise RuntimeError("Prowlarr indexer schema did not contain 'nyaasi'")
         payload = {
@@ -574,7 +634,7 @@ def reconcile_prowlarr_nyaa_indexer(client: httpx.Client, *, dry_run: bool) -> S
             "appProfileId": template.get("appProfileId") or 1,
             "priority": template.get("priority") or 25,
         }
-        client.post("/api/v1/indexer", json=payload).raise_for_status()
+        client.post(endpoint, json=payload).raise_for_status()
         client.post("/api/v1/command", json={"name": "ApplicationIndexerSync"}).raise_for_status()
 
     return StepResult("Prowlarr -> Nyaa.si", True, "Add Nyaa.si indexer and trigger ApplicationIndexerSync")
@@ -585,29 +645,36 @@ def _run_sonarr_track(
     *,
     dry_run: bool,
     transport: httpx.BaseTransport | None,
+    client: httpx.Client | None = None,
 ) -> list[StepResult]:
     assert cfg.sonarr_api_key is not None
-    with httpx.Client(
-        base_url=cfg.sonarr_url,
-        headers={"X-Api-Key": cfg.sonarr_api_key},
-        timeout=_RECONCILE_TIMEOUT,
-        transport=transport,
-    ) as client:
-        unhealthy = _unhealthy_sources(client, "v3")
+    with contextlib.ExitStack() as stack:
+        if client is None:
+            api_client: _ApiClient = stack.enter_context(
+                httpx.Client(
+                    base_url=cfg.sonarr_url,
+                    headers={"X-Api-Key": cfg.sonarr_api_key},
+                    timeout=_RECONCILE_TIMEOUT,
+                    transport=transport,
+                )
+            )
+        else:
+            api_client = _ServarrClient(client, cfg.sonarr_url, cfg.sonarr_api_key)
+        unhealthy = _unhealthy_sources(api_client, "v3")
         return [
-            reconcile_sonarr_media_management(client, dry_run=dry_run),
-            reconcile_sonarr_naming(client, dry_run=dry_run),
-            reconcile_sonarr_root_folder(client, cfg.tv_root_folder, dry_run=dry_run),
-            reconcile_sonarr_indexer_config(client, dry_run=dry_run),
+            reconcile_sonarr_media_management(api_client, dry_run=dry_run),
+            reconcile_sonarr_naming(api_client, dry_run=dry_run),
+            reconcile_sonarr_root_folder(api_client, cfg.tv_root_folder, dry_run=dry_run),
+            reconcile_sonarr_indexer_config(api_client, dry_run=dry_run),
             reconcile_sonarr_qbittorrent(
-                client,
+                api_client,
                 cfg.homelab_username,
                 cfg.homelab_password,
                 unhealthy_sources=unhealthy,
                 dry_run=dry_run,
             ),
             reconcile_sonarr_jellyfin(
-                client,
+                api_client,
                 cfg.jellyfin_api_key,
                 unhealthy_sources=unhealthy,
                 dry_run=dry_run,
@@ -620,24 +687,31 @@ def _run_prowlarr_track(
     *,
     dry_run: bool,
     transport: httpx.BaseTransport | None,
+    client: httpx.Client | None = None,
 ) -> list[StepResult]:
     assert cfg.prowlarr_api_key is not None
     assert cfg.sonarr_api_key is not None
-    with httpx.Client(
-        base_url=cfg.prowlarr_url,
-        headers={"X-Api-Key": cfg.prowlarr_api_key},
-        timeout=_RECONCILE_TIMEOUT,
-        transport=transport,
-    ) as client:
-        unhealthy = _unhealthy_sources(client, "v1")
+    with contextlib.ExitStack() as stack:
+        if client is None:
+            api_client: _ApiClient = stack.enter_context(
+                httpx.Client(
+                    base_url=cfg.prowlarr_url,
+                    headers={"X-Api-Key": cfg.prowlarr_api_key},
+                    timeout=_RECONCILE_TIMEOUT,
+                    transport=transport,
+                )
+            )
+        else:
+            api_client = _ServarrClient(client, cfg.prowlarr_url, cfg.prowlarr_api_key)
+        unhealthy = _unhealthy_sources(api_client, "v1")
         return [
             reconcile_prowlarr_sonarr_app(
-                client,
+                api_client,
                 cfg.sonarr_api_key,
                 unhealthy_sources=unhealthy,
                 dry_run=dry_run,
             ),
-            reconcile_prowlarr_nyaa_indexer(client, dry_run=dry_run),
+            reconcile_prowlarr_nyaa_indexer(api_client, dry_run=dry_run),
         ]
 
 
@@ -646,14 +720,15 @@ def run_reconciliation(
     *,
     dry_run: bool,
     transport: httpx.BaseTransport | None = None,
+    client: httpx.Client | None = None,
 ) -> list[StepResult]:
     """Run Sonarr and Prowlarr bootstrap tracks concurrently and return ordered results."""
     if not cfg.sonarr_api_key or not cfg.prowlarr_api_key:
         raise RuntimeError("Sonarr and Prowlarr API keys are required before reconciliation")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        s_fut = pool.submit(_run_sonarr_track, cfg, dry_run=dry_run, transport=transport)
-        p_fut = pool.submit(_run_prowlarr_track, cfg, dry_run=dry_run, transport=transport)
+        s_fut = pool.submit(_run_sonarr_track, cfg, dry_run=dry_run, transport=transport, client=client)
+        p_fut = pool.submit(_run_prowlarr_track, cfg, dry_run=dry_run, transport=transport, client=client)
         return [*s_fut.result(), *p_fut.result()]
 
 
@@ -693,6 +768,7 @@ def _render_execution(
     preconditions: list[PreconditionResult],
     *,
     dry_run: bool,
+    client: httpx.Client | None = None,
 ) -> int:
     mode_label = "[bold yellow](DRY RUN)[/]" if dry_run else "[bold green](APPLY)[/]"
     prefix = "[bold cyan]\\[sonarr/bootstrap][/]"
@@ -709,7 +785,7 @@ def _render_execution(
         console.print("[bold red]Aborting: upstream preconditions failed. Resolve the items above first.[/]")
         return 1
 
-    steps = run_reconciliation(cfg, dry_run=dry_run)
+    steps = run_reconciliation(cfg, dry_run=dry_run, client=client)
     changes = sum(1 for s in steps if s.changed)
     console.print("[bold]Reconciliation Steps:[/]")
     for step in steps:
@@ -760,10 +836,11 @@ def main() -> int:
     if args.test:
         return run_tests()
     cfg = load_bootstrap_config(homelab_dir=args.homelab_dir, env_file=args.env_file)
-    preconditions = check_preconditions(cfg)
-    if args.info:
-        return _render_info_table(cfg, preconditions)
-    return _render_execution(cfg, preconditions, dry_run=not args.apply)
+    with httpx.Client(timeout=_RECONCILE_TIMEOUT) as shared_client:
+        preconditions = check_preconditions(cfg, client=shared_client)
+        if args.info:
+            return _render_info_table(cfg, preconditions)
+        return _render_execution(cfg, preconditions, dry_run=not args.apply, client=shared_client)
 
 
 # ==============================================================================
@@ -952,6 +1029,59 @@ class TestBootstrapArr(unittest.TestCase):
         unhealthy_dry = run_reconciliation(cfg, dry_run=True, transport=transport)
         qbit_step = next(s for s in unhealthy_dry if s.name == "Sonarr -> qBittorrent")
         assert qbit_step.changed is True
+
+    def test_shared_client_end_to_end(self) -> None:
+        cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
+        server = _FakeServarrServer()
+        seen_requests: list[tuple[str, str, str | None]] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            seen_requests.append((req.url.host, req.url.path, req.headers.get("X-Api-Key")))
+            if req.url.path == "/api/v3/system/status":
+                return httpx.Response(200, json={"version": "4.0.0"})
+            if req.url.path == "/api/v1/system/status":
+                return httpx.Response(200, json={"version": "1.0.0"})
+            if req.url.path == "/api/v2/auth/login":
+                return httpx.Response(200, text="Ok.")
+            if req.url.path == "/System/Info":
+                return httpx.Response(200, json={"ServerName": "JF"})
+            return server.handle(req)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as shared_client:
+            checks = check_preconditions(cfg, client=shared_client)
+            assert all(c.ok for c in checks)
+            steps = run_reconciliation(cfg, dry_run=False, client=shared_client)
+            assert len(steps) == 8
+            assert all(s.changed for s in steps)
+
+        assert ("sonarr.example.com", "/api/v3/config/mediamanagement", "sonarr-key-1234") in seen_requests
+        assert ("prowlarr.example.com", "/api/v1/applications", "prowlarr-key-5678") in seen_requests
+
+    def test_malformed_json_payload_raises_runtime_error(self) -> None:
+        for body in ("null", "[]", "{not-json"):
+            transport = httpx.MockTransport(lambda _r, b=body: httpx.Response(200, text=b))
+            err_msg = ""
+            with httpx.Client(base_url="https://sonarr.example.com", transport=transport) as client:
+                try:
+                    reconcile_sonarr_media_management(client, dry_run=True)
+                except RuntimeError as exc:
+                    err_msg = str(exc)
+            assert "Unexpected JSON payload" in err_msg
+
+        list_bad_transport = httpx.MockTransport(lambda _r: httpx.Response(200, text="{}"))
+        list_err = ""
+        with httpx.Client(base_url="https://sonarr.example.com", transport=list_bad_transport) as client:
+            try:
+                reconcile_sonarr_root_folder(client, "/srv/storage/media/tv", dry_run=True)
+            except RuntimeError as exc:
+                list_err = str(exc)
+        assert "Unexpected JSON payload" in list_err
+
+    def test_invalid_utf8_bytes_in_env_and_xml(self) -> None:
+        (self.homelab_dir / ".env").write_bytes(b"\xff\xfe\x00invalid")
+        (self.homelab_dir / "sonarr" / "config" / "config.xml").write_bytes(b"\xff\xfe<Config/>")
+        assert parse_env_file(self.homelab_dir / ".env") == {}
+        assert read_xml_api_key(self.homelab_dir / "sonarr" / "config" / "config.xml") is None
 
 
 def run_tests() -> int:

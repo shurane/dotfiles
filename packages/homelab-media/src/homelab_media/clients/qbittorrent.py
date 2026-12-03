@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from homelab_media.clients import DEFAULT_HTTP_TIMEOUT as DEFAULT_TIMEOUT
+from homelab_media.clients import get_ssl_context
 from homelab_media.models import TorrentItem
 
 
@@ -33,7 +34,7 @@ class QBittorrentClient:
         Returns (is_online, list_of_torrents). Falls back gracefully on network/auth errors.
         """
         try:
-            with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
+            with httpx.Client(base_url=self.base_url, timeout=self.timeout, verify=get_ssl_context()) as client:
                 if self.username and self.password:
                     login_resp = client.post(
                         "/api/v2/auth/login",
@@ -68,7 +69,7 @@ class QBittorrentClient:
         if not torrent_hash:
             return set(), 0
         try:
-            with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
+            with httpx.Client(base_url=self.base_url, timeout=self.timeout, verify=get_ssl_context()) as client:
                 if self.username and self.password:
                     login_resp = client.post(
                         "/api/v2/auth/login",

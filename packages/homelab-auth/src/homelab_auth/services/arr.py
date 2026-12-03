@@ -59,7 +59,7 @@ def read_arr_api_key(config_xml_path: Path) -> str | None:
         return None
     try:
         root = ET.parse(config_xml_path).getroot()
-    except (ET.ParseError, OSError):
+    except (ET.ParseError, OSError, UnicodeDecodeError):
         return None
     api_key = (root.findtext("ApiKey") or "").strip()
     return api_key or None
@@ -114,12 +114,18 @@ def apply_arr(target: ArrTarget, auth: HomelabAuth, *, base_url: str | None = No
         host_resp = client.get(f"{resolved_url}/api/{target.api_version}/config/host")
         host_resp.raise_for_status()
         host_cfg = host_resp.json()
+        if not isinstance(host_cfg, dict):
+            raise RuntimeError(f"Unexpected non-object /config/host response from {target.display_name}")
+
+        login_ok = False
+        with contextlib.suppress(httpx.HTTPError, OSError):
+            login_ok = arr_login(client, resolved_url, target.cookie_name, auth.username, auth.password)
 
         already_configured = (
             host_cfg.get("authenticationMethod") == "forms"
             and host_cfg.get("authenticationRequired") == "enabled"
             and host_cfg.get("username") == auth.username
-            and arr_login(client, resolved_url, target.cookie_name, auth.username, auth.password)
+            and login_ok
         )
         if already_configured:
             return
