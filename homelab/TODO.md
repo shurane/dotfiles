@@ -1,0 +1,5 @@
+# Homelab TODO
+
+## Unified DAG Bootstrap Orchestrator
+
+Build a top-level bootstrap orchestrator (e.g., `homelab/bootstrap.py` using Python's `graphlib.TopologicalSorter`) to sequence host setup, container startup, credential provisioning, and inter-service wiring without race conditions. Several bootstrap steps have strict upstream dependencies—for example, `jellyfin/docker-compose.yml` requires GPU GIDs in `.env` before `docker compose up`, while `sonarr/bootstrap.py` synchronously validates qBittorrent credentials, `JELLYFIN_API_KEY`, and Servarr `config.xml` API keys on save. Modeling these tasks as an explicit DAG lets independent steps run concurrently within four ordered waves: (0) host/GPU `.env` detection, (1) `docker compose up -d`, (2) per-service `homelab-auth` credentials (including seeding `JELLYFIN_API_KEY` into `jellyfin.db` on fresh hosts) plus `jellyfin/bootstrap.py` XML tuning, and (3) cross-service `sonarr/bootstrap.py` wiring. Each node should expose a uniform check/apply interface so the orchestrator preserves the repo-wide dry-run preview default and idempotent `--apply` behavior.
