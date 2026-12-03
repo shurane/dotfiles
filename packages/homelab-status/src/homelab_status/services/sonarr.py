@@ -204,6 +204,15 @@ def _summarize_queue(queue_data: dict[str, Any]) -> SonarrQueueSummary:
     )
 
 
+def _is_indexer_enabled(item: dict[str, Any]) -> bool:
+    """Return True if a Sonarr v3/v4 indexer entry is enabled."""
+    if item.get("enable") is False:
+        return False
+    return item.get("enable") is True or any(
+        item.get(flag) is True for flag in ("enableRss", "enableAutomaticSearch", "enableInteractiveSearch")
+    )
+
+
 def _summarize_wiring(raw: SonarrRawData) -> SonarrWiringSummary:
     """Extract download clients, indexers, Jellyfin Connect, hardlink, and naming settings."""
     enabled_clients = [
@@ -214,7 +223,7 @@ def _summarize_wiring(raw: SonarrRawData) -> SonarrWiringSummary:
     enabled_indexers = [
         str(idx.get("name") or idx.get("implementation") or "Unknown")
         for idx in raw.indexers
-        if isinstance(idx, dict) and idx.get("enable") is True
+        if isinstance(idx, dict) and _is_indexer_enabled(idx)
     ]
     media_browser = [
         n

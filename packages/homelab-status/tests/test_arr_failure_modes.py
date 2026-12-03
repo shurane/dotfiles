@@ -106,7 +106,15 @@ def _sonarr_transport(
                 else download_clients
             ),
             "/api/v3/indexer": (
-                [{"name": "Nyaa.si (Prowlarr)", "implementation": "Torznab", "enable": True}]
+                [
+                    {
+                        "name": "Nyaa.si (Prowlarr)",
+                        "implementation": "Torznab",
+                        "enableRss": True,
+                        "enableAutomaticSearch": True,
+                        "enableInteractiveSearch": True,
+                    }
+                ]
                 if indexers is None
                 else indexers
             ),
@@ -420,3 +428,53 @@ async def test_sonarr_container_missing_with_http_failure() -> None:
 
     assert res.status == HealthStatus.UNHEALTHY
     assert "container missing" in res.summary
+
+
+@pytest.mark.anyio
+async def test_sonarr_v4_indexer_enabled_detection() -> None:
+    ctx = _make_mock_context()
+
+    # Realistic Sonarr v4 indexer (no 'enable' key, RSS + AutoSearch enabled)
+    v4_enabled = [
+        {
+            "name": "Nyaa.si (Prowlarr)",
+            "implementation": "Torznab",
+            "enableRss": True,
+            "enableAutomaticSearch": True,
+            "enableInteractiveSearch": False,
+        }
+    ]
+    with _patch_async_client(_sonarr_transport(indexers=v4_enabled)):
+        res_ok = await check_sonarr(ctx)
+    assert res_ok.status == HealthStatus.HEALTHY
+    assert res_ok.raw_data["wiring"]["enabled_indexers"] == ["Nyaa.si (Prowlarr)"]
+
+    # All search/RSS flags disabled -> DEGRADED
+    v4_disabled = [
+        {
+            "name": "Nyaa.si (Prowlarr)",
+            "implementation": "Torznab",
+            "enableRss": False,
+            "enableAutomaticSearch": False,
+            "enableInteractiveSearch": False,
+        }
+    ]
+    with _patch_async_client(_sonarr_transport(indexers=v4_disabled)):
+        res_off = await check_sonarr(ctx)
+    assert res_off.status == HealthStatus.DEGRADED
+    assert res_off.raw_data["wiring"]["enabled_indexers"] == []
+
+    # Explicit enable=False overrides RSS/Search flags
+    explicit_disabled = [
+        {
+            "name": "Nyaa.si (Prowlarr)",
+            "implementation": "Torznab",
+            "enable": False,
+            "enableRss": True,
+            "enableAutomaticSearch": True,
+        }
+    ]
+    with _patch_async_client(_sonarr_transport(indexers=explicit_disabled)):
+        res_exp_off = await check_sonarr(ctx)
+    assert res_exp_off.status == HealthStatus.DEGRADED
+    assert res_exp_off.raw_data["wiring"]["enabled_indexers"] == []
