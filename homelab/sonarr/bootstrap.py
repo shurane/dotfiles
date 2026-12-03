@@ -281,9 +281,13 @@ def check_preconditions(
             results.append(PreconditionResult("Jellyfin API Key", False, "Missing JELLYFIN_API_KEY in .env"))
         else:
             try:
+                jf_auth = (
+                    'MediaBrowser Client="homelab-bootstrap", Device="homelab", '
+                    f'DeviceId="homelab", Version="1.0.0", Token="{cfg.jellyfin_api_key}"'
+                )
                 resp = client.get(
                     f"{cfg.jellyfin_url}/System/Info",
-                    headers={"X-Emby-Token": cfg.jellyfin_api_key},
+                    headers={"Authorization": jf_auth, "X-Emby-Token": cfg.jellyfin_api_key},
                 )
                 if resp.status_code == 200:
                     results.append(
