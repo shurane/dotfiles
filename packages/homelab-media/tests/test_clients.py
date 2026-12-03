@@ -251,8 +251,12 @@ def test_jellyfin_probe_missing_media_info(monkeypatch) -> None:
     assert probed_ids == ["missing-1"]
 
 
-def test_tvdb_get_season_episodes(monkeypatch) -> None:
+def test_tvdb_get_season_episodes() -> None:
+    calls = 0
+
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
         if request.url.path == "/v4/login":
             return httpx.Response(200, json={"data": {"token": "jwt-token"}})
         if request.url.path == "/v4/series/376098/episodes/default":
@@ -276,14 +280,12 @@ def test_tvdb_get_season_episodes(monkeypatch) -> None:
             )
         return httpx.Response(404)
 
-    orig_client = httpx.Client
-    monkeypatch.setattr(
-        httpx,
-        "Client",
-        lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
-    )
-    tvdb = TvdbClient(api_key="test-key")
-    eps = tvdb.get_season_episodes(376098, 1)
+    with TvdbClient(api_key="test-key", transport=httpx.MockTransport(handler)) as tvdb:
+        eps = tvdb.get_season_episodes(376098, 1)
+        eps_cached = tvdb.get_season_episodes(376098, 1)
+
+    assert calls == 2  # 1 login + 1 season fetch; second call served from cache
+    assert eps == eps_cached
     assert eps == {
         3: {
             "episode_number": 3,
@@ -362,6 +364,129 @@ def test_jellyfin_reconcile_falls_back_to_tvdb(monkeypatch) -> None:
             return {3: {"episode_number": 3, "name": "OutKast", "overview": "Ep 3", "image_url": ""}}
 
     jf = JellyfinClient("https://jf.local", "secret-token")
-    updated, _probed = jf.reconcile_library(tmdb_client=_EmptyTmdb(api_key="tmdb-key"), tvdb_client=_StubTvdb())
+    updated, _probed = jf.reconcile_library(
+        tmdb_client=_EmptyTmdb(api_key="tmdb-key"),
+        tvdb_client=_StubTvdb(api_key="tvdb-key"),
+    )
     assert updated == ["Lanterns"]
     assert posted == [{"Id": "ep-3", "Name": "OutKast", "Overview": "Ep 3", "ParentIndexNumber": 1, "IndexNumber": 3}]
+
+
+def test_jellyfin_reconcile_tvdb_only_without_tmdb(monkeypatch) -> None:
+    posted: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/Items" and request.url.params.get("IncludeItemTypes") == "Series,Movie":
+            return httpx.Response(
+                200,
+                json={
+                    "Items": [
+                        {
+                            "Id": "series-1",
+                            "Name": "Lanterns",
+                            "Type": "Series",
+                            "ProviderIds": {"Tmdb": "not-an-int", "Tvdb": "376098"},
+                            "ImageTags": {"Primary": "tag"},
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/Items":
+            return httpx.Response(
+                200,
+                json={
+                    "Items": [
+                        {
+                            "Id": "ep-4",
+                            "Name": "S01E04",
+                            "Type": "Episode",
+                            "SeriesId": "series-1",
+                            "SeriesName": "Lanterns",
+                            "ParentIndexNumber": 1,
+                            "IndexNumber": 4,
+                            "MediaSources": [{"MediaStreams": [{"Type": "Video", "Width": 1920}]}],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/Users":
+            return httpx.Response(200, json=[{"Id": "user-1"}])
+        if request.url.path == "/Users/user-1/Items/ep-4":
+            return httpx.Response(200, json={"Id": "ep-4", "Name": "S01E04", "ParentIndexNumber": 1, "IndexNumber": 4})
+        if request.url.path == "/Items/ep-4" and request.method == "POST":
+            posted.append(json.loads(request.content))
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    class _StubTvdb(TvdbClient):
+        def get_season_episodes(self, tvdb_id: int, season_num: int) -> dict[int, dict[str, object]]:
+            return {4: {"episode_number": 4, "name": "The Weenie", "overview": "Ep 4", "image_url": ""}}
+
+    jf = JellyfinClient("https://jf.local", "secret-token")
+    updated, _probed = jf.reconcile_library(tmdb_client=None, tvdb_client=_StubTvdb(api_key="tvdb-key"))
+    assert updated == ["Lanterns"]
+    assert posted[0]["Name"] == "The Weenie"
+
+
+def test_jellyfin_find_unpopulated_episodes_uses_slim_query(monkeypatch) -> None:
+    seen_params: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_params.append(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json={
+                "Items": [
+                    {
+                        "Type": "Episode",
+                        "Name": "Pilot",
+                        "SeriesId": "s1",
+                        "SeriesName": "Clean Show",
+                        "ParentIndexNumber": 1,
+                        "IndexNumber": 1,
+                    },
+                    {
+                        "Type": "Episode",
+                        "Name": "S02E03",
+                        "SeriesId": "s2",
+                        "SeriesName": "Raw Show",
+                        "ParentIndexNumber": 2,
+                        "IndexNumber": 3,
+                    },
+                    {
+                        "Type": "Episode",
+                        "Name": "Named But Unlinked",
+                        "SeriesId": None,
+                        "SeriesName": "Orphan Show",
+                        "ParentIndexNumber": 1,
+                        "IndexNumber": 2,
+                    },
+                ]
+            },
+        )
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    jf = JellyfinClient("https://jf.local", "secret-token")
+    counts = jf.find_unpopulated_episodes()
+    assert counts == {"Raw Show": 1, "Orphan Show": 1}
+    assert seen_params == [
+        {
+            "Recursive": "true",
+            "IncludeItemTypes": "Episode",
+            "EnableImages": "false",
+            "EnableUserData": "false",
+        }
+    ]

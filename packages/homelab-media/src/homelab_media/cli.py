@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import os
 import sys
 from pathlib import Path
@@ -106,6 +108,41 @@ def _resolve_review_specs(
     return resolved_actions
 
 
+def _refresh_and_reconcile_jellyfin(
+    config: MediaConfig,
+    *,
+    tmdb_fill: bool,
+    fail_on_error: bool,
+) -> None:
+    """Trigger Jellyfin scan and run library reconciliation with optional TMDB/TVDB episode fill."""
+    jf = JellyfinClient(config.jellyfin_url, config.jellyfin_api_key)
+    ok, msg = jf.trigger_refresh()
+    style = "green" if ok else ("red" if fail_on_error else "yellow")
+    console.print(f"[{style}]{msg}[/{style}]")
+    if not ok:
+        if fail_on_error:
+            raise typer.Exit(code=1)
+        return
+
+    with contextlib.ExitStack() as stack:
+        tmdb = (
+            stack.enter_context(TmdbClient(api_key=config.tmdb_api_key, read_token=config.tmdb_read_token))
+            if tmdb_fill
+            else None
+        )
+        tvdb = (
+            stack.enter_context(TvdbClient(api_key=config.tvdb_api_key))
+            if (tmdb_fill and config.tvdb_api_key)
+            else None
+        )
+        updated, probed = jf.reconcile_library(tmdb_client=tmdb, tvdb_client=tvdb)
+
+    if updated:
+        console.print(f"[green]Reconciled {len(updated)} item(s): {', '.join(updated)}[/green]")
+    if probed:
+        console.print(f"[green]Probed media info for {probed} item(s).[/green]")
+
+
 @app.command()
 def plan(
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON GapReport."),
@@ -116,20 +153,30 @@ def plan(
     config = load_config()
     _maybe_dispatch_remote(config)
 
-    report = scan_media_gaps(config, use_qbittorrent=not offline)
     if json_output:
+        report = scan_media_gaps(config, use_qbittorrent=not offline)
         typer.echo(report.model_dump_json(indent=2))
         return
+
+    check_jf = not offline and bool(config.jellyfin_api_key)
+    if check_jf:
+        jf = JellyfinClient(config.jellyfin_url, config.jellyfin_api_key)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            jf_future = pool.submit(jf.find_unpopulated_episodes)
+            report = scan_media_gaps(config, use_qbittorrent=not offline)
+            unpopulated = jf_future.result()
+    else:
+        report = scan_media_gaps(config, use_qbittorrent=not offline)
+        unpopulated = {}
+
     render_gap_report(report, console=console, verbose=verbose)
-    if not offline and config.jellyfin_api_key:
-        unpopulated = JellyfinClient(config.jellyfin_url, config.jellyfin_api_key).find_unpopulated_episodes()
-        if unpopulated:
-            total = sum(unpopulated.values())
-            shows = ", ".join(f"{name} ({cnt})" for name, cnt in sorted(unpopulated.items()))
-            console.print(
-                f"[yellow]Jellyfin: {total} episode(s) missing metadata ({shows}); "
-                "run `media refresh --tmdb-fill`[/yellow]"
-            )
+    if unpopulated:
+        total = sum(unpopulated.values())
+        shows = ", ".join(f"{name} ({cnt})" for name, cnt in sorted(unpopulated.items()))
+        console.print(
+            f"[yellow]Jellyfin: {total} episode(s) missing metadata ({shows}); "
+            "run `media refresh --tmdb-fill`[/yellow]"
+        )
 
 
 @app.command()
@@ -161,22 +208,7 @@ def sync(
     render_execution_summary(summary, dry_run=not apply, console=console)
 
     if apply and summary.linked_count > 0 and not no_refresh:
-        jf = JellyfinClient(config.jellyfin_url, config.jellyfin_api_key)
-        ok, msg = jf.trigger_refresh()
-        style = "green" if ok else "yellow"
-        console.print(f"[{style}]{msg}[/{style}]")
-        if ok:
-            tmdb = TmdbClient(api_key=config.tmdb_api_key, read_token=config.tmdb_read_token) if tmdb_fill else None
-            tvdb = TvdbClient(api_key=config.tvdb_api_key) if (tmdb_fill and config.tvdb_api_key) else None
-            try:
-                updated, probed = jf.reconcile_library(tmdb_client=tmdb, tvdb_client=tvdb)
-            finally:
-                if tmdb is not None:
-                    tmdb.close()
-            if updated:
-                console.print(f"[green]Reconciled {len(updated)} item(s): {', '.join(updated)}[/green]")
-            if probed:
-                console.print(f"[green]Probed media info for {probed} item(s).[/green]")
+        _refresh_and_reconcile_jellyfin(config, tmdb_fill=tmdb_fill, fail_on_error=False)
 
     if summary.errors:
         raise typer.Exit(code=1)
@@ -192,23 +224,7 @@ def refresh(
 ) -> None:
     """Trigger a Jellyfin library refresh and identify any unmatched series/movies."""
     config = load_config()
-    jf = JellyfinClient(config.jellyfin_url, config.jellyfin_api_key)
-    ok, msg = jf.trigger_refresh()
-    style = "green" if ok else "red"
-    console.print(f"[{style}]{msg}[/{style}]")
-    if not ok:
-        raise typer.Exit(code=1)
-    tmdb = TmdbClient(api_key=config.tmdb_api_key, read_token=config.tmdb_read_token) if tmdb_fill else None
-    tvdb = TvdbClient(api_key=config.tvdb_api_key) if (tmdb_fill and config.tvdb_api_key) else None
-    try:
-        updated, probed = jf.reconcile_library(tmdb_client=tmdb, tvdb_client=tvdb)
-    finally:
-        if tmdb is not None:
-            tmdb.close()
-    if updated:
-        console.print(f"[green]Reconciled {len(updated)} item(s): {', '.join(updated)}[/green]")
-    if probed:
-        console.print(f"[green]Probed media info for {probed} item(s).[/green]")
+    _refresh_and_reconcile_jellyfin(config, tmdb_fill=tmdb_fill, fail_on_error=True)
 
 
 @app.command()

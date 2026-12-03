@@ -9,6 +9,8 @@ import pytest
 from homelab_auth.common import build_options
 from homelab_auth.models import HomelabAuth, Service
 from homelab_auth.services.arr import (
+    PROWLARR_TARGET,
+    SONARR_TARGET,
     apply_arr,
     arr_login,
     read_arr_api_key,
@@ -91,13 +93,7 @@ def test_apply_arr_updates_host_config(tmp_path: Path, auth: HomelabAuth, monkey
         patch("homelab_auth.services.arr.ensure_state_dir"),
         patch("homelab_auth.services.arr.compose_up") as mock_up,
     ):
-        apply_arr(
-            service_name="sonarr",
-            display_name="Sonarr",
-            base_url="https://sonarr.example.com",
-            api_version="v3",
-            auth=auth,
-        )
+        apply_arr(SONARR_TARGET, auth, base_url="https://sonarr.example.com")
         mock_up.assert_called_once_with("sonarr")
 
     assert len(put_payloads) == 1
@@ -108,14 +104,59 @@ def test_apply_arr_updates_host_config(tmp_path: Path, auth: HomelabAuth, monkey
     assert put_payloads[0]["passwordConfirmation"] == "testpassword123"
 
 
+def test_apply_arr_short_circuits_when_already_configured(
+    tmp_path: Path, auth: HomelabAuth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sonarr_cfg_dir = tmp_path / "sonarr" / "config"
+    sonarr_cfg_dir.mkdir(parents=True)
+    (sonarr_cfg_dir / "config.xml").write_text("<Config><ApiKey>secret-api-key</ApiKey></Config>", encoding="utf-8")
+
+    put_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal put_called
+        if request.url.path == "/ping":
+            return httpx.Response(200, json={"status": "OK"})
+        if request.url.path == "/api/v3/config/host" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "port": 8989,
+                    "authenticationMethod": "forms",
+                    "authenticationRequired": "enabled",
+                    "username": "testuser",
+                },
+            )
+        if request.url.path == "/login" and request.method == "POST":
+            return httpx.Response(
+                302,
+                headers={"Location": "/", "Set-Cookie": "SonarrAuth=ok; Path=/; HttpOnly"},
+            )
+        if request.url.path == "/api/v3/config/host" and request.method == "PUT":
+            put_called = True
+            return httpx.Response(202, json={})
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr("homelab_auth.services.arr.ROOT", tmp_path)
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    with (
+        patch("homelab_auth.services.arr.ensure_state_dir"),
+        patch("homelab_auth.services.arr.compose_up"),
+    ):
+        apply_arr(SONARR_TARGET, auth, base_url="https://sonarr.example.com")
+
+    assert put_called is False
+
+
 def test_verify_arr_raises_when_rejected(auth: HomelabAuth) -> None:
     with (
         patch("homelab_auth.services.arr.arr_login", return_value=False),
         pytest.raises(RuntimeError, match="Prowlarr rejected centralized credentials"),
     ):
-        verify_arr(
-            display_name="Prowlarr",
-            base_url="https://prowlarr.example.com",
-            cookie_name="ProwlarrAuth",
-            auth=auth,
-        )
+        verify_arr(PROWLARR_TARGET, auth, base_url="https://prowlarr.example.com")

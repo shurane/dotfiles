@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import httpx
 from homelab_core.services import make_jellyfin_auth_headers
@@ -16,6 +16,92 @@ if TYPE_CHECKING:
 
 _APPLY_TIMEOUT = httpx.Timeout(30.0, connect=2.0)
 _RAW_EP_NAME_RE = re.compile(r"^S(\d+)E(\d+)$", re.IGNORECASE)
+
+
+def _series_provider_int_map(series_items: list[dict[str, Any]], provider_key: str) -> dict[str, int]:
+    """Build `{series_id: int_provider_id}` while safely ignoring non-numeric IDs."""
+    mapping: dict[str, int] = {}
+    for item in series_items:
+        if item.get("Type") != "Series" or not item.get("Id"):
+            continue
+        raw_val = (item.get("ProviderIds") or {}).get(provider_key)
+        if raw_val and str(raw_val).isdigit():
+            mapping[str(item["Id"])] = int(raw_val)
+    return mapping
+
+
+def _parse_raw_episode_numbers(ep: dict[str, Any]) -> tuple[int, int] | None:
+    """Extract `(season_num, ep_num)` from a raw `SxxEyy`-named episode item."""
+    match = _RAW_EP_NAME_RE.match(str(ep.get("Name") or ""))
+    if not match:
+        return None
+    parent_idx = ep.get("ParentIndexNumber")
+    ep_idx = ep.get("IndexNumber")
+    season_num = parent_idx if isinstance(parent_idx, int) else int(match.group(1))
+    ep_num = ep_idx if isinstance(ep_idx, int) else int(match.group(2))
+    return season_num, ep_num
+
+
+class _EpisodeFillCtx(NamedTuple):
+    tmdb_by_series: dict[str, int]
+    tvdb_by_series: dict[str, int]
+    tmdb_client: TmdbClient | None
+    tvdb_client: TvdbClient | None
+    tmdb_cache: dict[tuple[int, int], dict[int, dict[str, Any]]]
+
+
+def _resolve_episode_metadata(
+    series_id: str,
+    season_num: int,
+    ep_num: int,
+    ctx: _EpisodeFillCtx,
+) -> dict[str, Any] | None:
+    """Resolve episode metadata from TMDB first, falling back to TVDB when absent."""
+    if ctx.tmdb_client is not None and ctx.tmdb_client.is_configured and series_id in ctx.tmdb_by_series:
+        tmdb_id = ctx.tmdb_by_series[series_id]
+        if (tmdb_id, season_num) not in ctx.tmdb_cache:
+            ctx.tmdb_cache[(tmdb_id, season_num)] = ctx.tmdb_client.get_season_episodes(tmdb_id, season_num)
+        if match := ctx.tmdb_cache[(tmdb_id, season_num)].get(ep_num):
+            return match
+
+    if ctx.tvdb_client is not None and ctx.tvdb_client.is_configured and series_id in ctx.tvdb_by_series:
+        tvdb_id = ctx.tvdb_by_series[series_id]
+        return ctx.tvdb_client.get_season_episodes(tvdb_id, season_num).get(ep_num)
+
+    return None
+
+
+def _apply_episode_metadata(
+    client: httpx.Client,
+    uid: str,
+    ep_id: str,
+    numbers: tuple[int, int],
+    meta: dict[str, Any],
+) -> bool:
+    """Write episode Name, Overview, numbers, and Primary still image into Jellyfin."""
+    season_num, ep_num = numbers
+    try:
+        dto = client.get(f"/Users/{uid}/Items/{ep_id}").json()
+        dto["Name"] = meta["name"]
+        dto["Overview"] = meta.get("overview") or ""
+        if not isinstance(dto.get("ParentIndexNumber"), int):
+            dto["ParentIndexNumber"] = season_num
+        if not isinstance(dto.get("IndexNumber"), int):
+            dto["IndexNumber"] = ep_num
+        client.post(f"/Items/{ep_id}", json=dto).raise_for_status()
+        image_url = (
+            f"https://image.tmdb.org/t/p/original{still}"
+            if (still := meta.get("still_path"))
+            else meta.get("image_url")
+        )
+        if image_url:
+            client.post(
+                f"/Items/{ep_id}/RemoteImages/Download",
+                params={"Type": "Primary", "ImageUrl": image_url},
+            )
+    except (httpx.HTTPError, ValueError):
+        return False
+    return True
 
 
 class JellyfinClient:
@@ -52,20 +138,23 @@ class JellyfinClient:
             return False, f"Jellyfin refresh failed: {exc}"
         return True, f"Triggered Jellyfin library refresh at {url}"
 
-    def fetch_inventory_items(self) -> list[dict[str, Any]]:
+    def fetch_inventory_items(self, client: httpx.Client | None = None) -> list[dict[str, Any]]:
         """Fetch all Movie and Episode items with MediaSources, SeriesName, and Path."""
         if not self.api_key:
             return []
 
-        with httpx.Client(base_url=self.base_url, headers=self._headers(), timeout=_APPLY_TIMEOUT) as client:
-            resp = client.get(
-                "/Items",
-                params={
-                    "Recursive": "true",
-                    "IncludeItemTypes": "Movie,Episode",
-                    "Fields": "MediaSources,SeriesName,Path,ImageTags",
-                },
-            )
+        params = {
+            "Recursive": "true",
+            "IncludeItemTypes": "Movie,Episode",
+            "Fields": "MediaSources,SeriesName,Path,ImageTags",
+        }
+        if client is not None:
+            resp = client.get("/Items", params=params)
+            resp.raise_for_status()
+            return list(resp.json().get("Items", []))
+
+        with httpx.Client(base_url=self.base_url, headers=self._headers(), timeout=_APPLY_TIMEOUT) as new_client:
+            resp = new_client.get("/Items", params=params)
             resp.raise_for_status()
             return list(resp.json().get("Items", []))
 
@@ -182,86 +271,46 @@ class JellyfinClient:
         client: httpx.Client,
         series_items: list[dict[str, Any]],
         episodes: list[dict[str, Any]],
-        tmdb_client: TmdbClient,
+        tmdb_client: TmdbClient | None,
         tvdb_client: TvdbClient | None = None,
     ) -> list[str]:
         """Populate raw `S01E03` episodes' Name, Overview, and still from TMDB (or TVDB fallback)."""
-        tmdb_by_series = {
-            str(s["Id"]): int(s["ProviderIds"]["Tmdb"])
-            for s in series_items
-            if s.get("Type") == "Series" and (s.get("ProviderIds") or {}).get("Tmdb")
-        }
-        tvdb_by_series = {
-            str(s["Id"]): int(s["ProviderIds"]["Tvdb"])
-            for s in series_items
-            if s.get("Type") == "Series" and (s.get("ProviderIds") or {}).get("Tvdb")
-        }
-        needs_fill = [
-            ep
+        tmdb_ready = tmdb_client is not None and tmdb_client.is_configured
+        tvdb_ready = tvdb_client is not None and tvdb_client.is_configured
+        tmdb_by_series = _series_provider_int_map(series_items, "Tmdb") if tmdb_ready else {}
+        tvdb_by_series = _series_provider_int_map(series_items, "Tvdb") if tvdb_ready else {}
+        eligible_series = set(tmdb_by_series) | set(tvdb_by_series)
+        if not eligible_series:
+            return []
+
+        candidates: list[tuple[dict[str, Any], tuple[int, int]]] = [
+            (ep, parsed)
             for ep in episodes
             if ep.get("Type") == "Episode"
-            and (
-                ep.get("SeriesId") in tmdb_by_series
-                or (tvdb_client is not None and ep.get("SeriesId") in tvdb_by_series)
-            )
-            and _RAW_EP_NAME_RE.match(str(ep.get("Name") or ""))
+            and str(ep.get("SeriesId") or "") in eligible_series
+            and (parsed := _parse_raw_episode_numbers(ep)) is not None
         ]
-        if not needs_fill:
+        if not candidates:
             return []
 
         try:
-            uid = client.get("/Users").json()[0]["Id"]
+            uid = str(client.get("/Users").json()[0]["Id"])
         except (httpx.HTTPError, ValueError, IndexError, KeyError):
             return []
 
-        tmdb_cache: dict[tuple[int, int], dict[int, dict[str, Any]]] = {}
-        tvdb_cache: dict[tuple[int, int], dict[int, dict[str, Any]]] = {}
+        ctx = _EpisodeFillCtx(
+            tmdb_by_series=tmdb_by_series,
+            tvdb_by_series=tvdb_by_series,
+            tmdb_client=tmdb_client,
+            tvdb_client=tvdb_client,
+            tmdb_cache={},
+        )
         filled_shows: set[str] = set()
-        for ep in needs_fill:
+        for ep, numbers in candidates:
             series_id = str(ep["SeriesId"])
-            m = _RAW_EP_NAME_RE.match(str(ep.get("Name") or ""))
-            if not m:
-                continue
-            season_num = ep["ParentIndexNumber"] if isinstance(ep.get("ParentIndexNumber"), int) else int(m.group(1))
-            ep_num = ep["IndexNumber"] if isinstance(ep.get("IndexNumber"), int) else int(m.group(2))
-
-            te: dict[str, Any] | None = None
-            if series_id in tmdb_by_series:
-                tmdb_id = tmdb_by_series[series_id]
-                if (tmdb_id, season_num) not in tmdb_cache:
-                    tmdb_cache[(tmdb_id, season_num)] = tmdb_client.get_season_episodes(tmdb_id, season_num)
-                te = tmdb_cache[(tmdb_id, season_num)].get(ep_num)
-
-            if not te and tvdb_client is not None and series_id in tvdb_by_series:
-                tvdb_id = tvdb_by_series[series_id]
-                if (tvdb_id, season_num) not in tvdb_cache:
-                    tvdb_cache[(tvdb_id, season_num)] = tvdb_client.get_season_episodes(tvdb_id, season_num)
-                te = tvdb_cache[(tvdb_id, season_num)].get(ep_num)
-
-            if not te or not te.get("name"):
-                continue
-            try:
-                dto = client.get(f"/Users/{uid}/Items/{ep['Id']}").json()
-                dto["Name"] = te["name"]
-                dto["Overview"] = te.get("overview") or ""
-                if not isinstance(dto.get("ParentIndexNumber"), int):
-                    dto["ParentIndexNumber"] = season_num
-                if not isinstance(dto.get("IndexNumber"), int):
-                    dto["IndexNumber"] = ep_num
-                client.post(f"/Items/{ep['Id']}", json=dto).raise_for_status()
-                image_url = (
-                    f"https://image.tmdb.org/t/p/original{still}"
-                    if (still := te.get("still_path"))
-                    else te.get("image_url")
-                )
-                if image_url:
-                    client.post(
-                        f"/Items/{ep['Id']}/RemoteImages/Download",
-                        params={"Type": "Primary", "ImageUrl": image_url},
-                    )
-                filled_shows.add(str(ep.get("SeriesName") or ep["SeriesId"]))
-            except (httpx.HTTPError, ValueError):
-                continue
+            meta = _resolve_episode_metadata(series_id, numbers[0], numbers[1], ctx)
+            if meta and meta.get("name") and _apply_episode_metadata(client, uid, str(ep["Id"]), numbers, meta):
+                filled_shows.add(str(ep.get("SeriesName") or series_id))
         return sorted(filled_shows)
 
     def find_unpopulated_episodes(self) -> dict[str, int]:
@@ -269,9 +318,21 @@ class JellyfinClient:
         if not self.api_key:
             return {}
         try:
-            items = self.fetch_inventory_items()
+            with httpx.Client(base_url=self.base_url, headers=self._headers(), timeout=self.timeout) as client:
+                resp = client.get(
+                    "/Items",
+                    params={
+                        "Recursive": "true",
+                        "IncludeItemTypes": "Episode",
+                        "EnableImages": "false",
+                        "EnableUserData": "false",
+                    },
+                )
+                resp.raise_for_status()
+                items = resp.json().get("Items", [])
         except (httpx.HTTPError, ValueError):
             return {}
+
         counts: dict[str, int] = {}
         for item in items:
             if item.get("Type") != "Episode":
@@ -292,7 +353,7 @@ class JellyfinClient:
     ) -> tuple[list[str], int]:
         """Reconcile unmatched items, missing posters, incomplete series, and unprobed media.
 
-        When `tmdb_client` is provided, also fills raw `SxxEyy` episode metadata from TMDB.
+        When `tmdb_client` or `tvdb_client` is provided, also fills raw `SxxEyy` episode metadata.
         Returns (updated_names, probed_count).
         """
         if not self.api_key:
@@ -326,12 +387,14 @@ class JellyfinClient:
                     updated.append(str(name))
 
             try:
-                media_items = self.fetch_inventory_items()
+                media_items = self.fetch_inventory_items(client=client)
             except (httpx.HTTPError, ValueError):
                 media_items = []
 
             updated.extend(self._refresh_incomplete_series(client, media_items))
-            if tmdb_client is not None and tmdb_client.is_configured:
+            if (tmdb_client is not None and tmdb_client.is_configured) or (
+                tvdb_client is not None and tvdb_client.is_configured
+            ):
                 updated.extend(
                     self._fill_episodes_from_tmdb(client, top_items, media_items, tmdb_client, tvdb_client=tvdb_client)
                 )

@@ -9,7 +9,7 @@
 """Sonarr & Prowlarr Inter-Service Bootstrap Manager.
 
 Idempotently configures both Sonarr and Prowlarr via their REST APIs after
-validating upstream preconditions (Sonarr, Prowlarr, qBittorrent auth, Jellyfin API key):
+validating upstream preconditions concurrently (Sonarr, Prowlarr, qBittorrent auth, Jellyfin API key):
 1. Sonarr Media Management & Naming (hardlinks enabled, Episode renaming + `Season {season:00}`)
 2. Sonarr Root Folder (`{MEDIA_DIR}/tv`, defaulting to `/mnt/mango/media/tv`)
 3. Sonarr Indexer Config (`rssSyncInterval = 60` minutes)
@@ -23,6 +23,7 @@ validating upstream preconditions (Sonarr, Prowlarr, qBittorrent auth, Jellyfin 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import json
 import os
@@ -41,6 +42,8 @@ console = Console()
 DEFAULT_MEDIA_DIR = "/mnt/mango/media"
 SYNC_CATEGORIES = [5000, 5010, 5020, 5030, 5040, 5045, 5050, 5070]
 ANIME_SYNC_CATEGORIES = [5070]
+_PROBE_TIMEOUT = httpx.Timeout(10.0, connect=2.0)
+_RECONCILE_TIMEOUT = httpx.Timeout(20.0, connect=2.0)
 
 
 class ArrBootstrapConfig(NamedTuple):
@@ -73,6 +76,37 @@ class StepResult(NamedTuple):
     summary: str
 
 
+class _ServarrProbeSpec(NamedTuple):
+    label: str
+    service_slug: str
+    base_url: str
+    api_ver: str
+    api_key: str | None
+    config_xml: Path
+
+
+class _ConfigSpec(NamedTuple):
+    step_name: str
+    endpoint: str
+    desired: dict[str, Any]
+    ok_summary: str
+
+
+class _ProviderSpec(NamedTuple):
+    step_name: str
+    endpoint: str
+    health_sources: frozenset[str]
+    implementation: str
+    config_contract: str
+    resource_name: str
+    top_level: dict[str, Any]
+    desired_fields: dict[str, Any]
+    masked_field_name: str
+    create_summary: str
+    ok_summary: str
+    update_summary: str
+
+
 def format_path(path: Path | None) -> str:
     """Format path relative to user's home directory (e.g. ~/dotfiles/...) if applicable."""
     if path is None:
@@ -91,9 +125,7 @@ def mask_secret(value: str | None) -> str:
     """Mask an API key or password for safe diagnostic output."""
     if not value:
         return "<missing>"
-    if len(value) <= 8:
-        return "********"
-    return f"{value[:4]}...{value[-4:]}"
+    return "********" if len(value) <= 8 else f"{value[:4]}...{value[-4:]}"
 
 
 def parse_env_file(env_path: Path) -> dict[str, str]:
@@ -106,8 +138,7 @@ def parse_env_file(env_path: Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, val = line.partition("=")
-        key = key.strip()
-        val = val.strip()
+        key, val = key.strip(), val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
             val = val[1:-1]
         if key:
@@ -120,18 +151,13 @@ def read_xml_api_key(config_xml: Path) -> str | None:
     if not config_xml.exists():
         return None
     try:
-        tree = ET.parse(config_xml)
-        key = (tree.getroot().findtext("ApiKey") or "").strip()
+        key = (ET.parse(config_xml).getroot().findtext("ApiKey") or "").strip()
         return key or None
     except (ET.ParseError, OSError):
         return None
 
 
-def resolve_url(
-    service: str,
-    default_port: int,
-    env: dict[str, str],
-) -> str:
+def resolve_url(service: str, default_port: int, env: dict[str, str]) -> str:
     """Resolve external/reachable HTTP URL for a homelab service."""
     env_key = f"{service.upper()}_URL"
     if override := (os.environ.get(env_key) or env.get(env_key)):
@@ -179,132 +205,100 @@ def load_bootstrap_config(
     )
 
 
+def _probe_servarr(client: httpx.Client, spec: _ServarrProbeSpec) -> PreconditionResult:
+    if not spec.api_key:
+        return PreconditionResult(
+            spec.label,
+            False,
+            f"Missing <ApiKey> in {format_path(spec.config_xml)} (start {spec.service_slug} first)",
+        )
+    try:
+        resp = client.get(f"{spec.base_url}/api/{spec.api_ver}/system/status", headers={"X-Api-Key": spec.api_key})
+        if resp.status_code == 200:
+            ver = resp.json().get("version", "unknown")
+            return PreconditionResult(spec.label, True, f"Reachable (v{ver}) at {spec.base_url}")
+        return PreconditionResult(spec.label, False, f"HTTP {resp.status_code} from {spec.base_url}")
+    except (httpx.HTTPError, ValueError) as exc:
+        return PreconditionResult(spec.label, False, f"Unreachable ({exc})")
+
+
+def _probe_qbittorrent(client: httpx.Client, cfg: ArrBootstrapConfig) -> PreconditionResult:
+    if not cfg.homelab_username or not cfg.homelab_password:
+        return PreconditionResult("qBittorrent Auth", False, "Missing HOMELAB_USERNAME or HOMELAB_PASSWORD in .env")
+    try:
+        resp = client.post(
+            f"{cfg.qbittorrent_url}/api/v2/auth/login",
+            data={"username": cfg.homelab_username, "password": cfg.homelab_password},
+        )
+        if resp.status_code == 204 or (resp.status_code == 200 and resp.text.strip() == "Ok."):
+            return PreconditionResult(
+                "qBittorrent Auth",
+                True,
+                f"Authenticated as '{cfg.homelab_username}' at {cfg.qbittorrent_url}",
+            )
+        return PreconditionResult(
+            "qBittorrent Auth",
+            False,
+            f"Login rejected at {cfg.qbittorrent_url} (run `auth --apply --services qbittorrent`)",
+        )
+    except httpx.HTTPError as exc:
+        return PreconditionResult("qBittorrent Auth", False, f"Unreachable ({exc})")
+
+
+def _probe_jellyfin(client: httpx.Client, cfg: ArrBootstrapConfig) -> PreconditionResult:
+    if not cfg.jellyfin_api_key:
+        return PreconditionResult("Jellyfin API Key", False, "Missing JELLYFIN_API_KEY in .env")
+    try:
+        jf_auth = (
+            'MediaBrowser Client="homelab-bootstrap", Device="homelab", '
+            f'DeviceId="homelab", Version="1.0.0", Token="{cfg.jellyfin_api_key}"'
+        )
+        resp = client.get(
+            f"{cfg.jellyfin_url}/System/Info",
+            headers={"Authorization": jf_auth, "X-Emby-Token": cfg.jellyfin_api_key},
+        )
+        if resp.status_code == 200:
+            return PreconditionResult("Jellyfin API Key", True, f"Valid token at {cfg.jellyfin_url}")
+        return PreconditionResult(
+            "Jellyfin API Key",
+            False,
+            f"HTTP {resp.status_code} at {cfg.jellyfin_url} (verify JELLYFIN_API_KEY in Jellyfin)",
+        )
+    except httpx.HTTPError as exc:
+        return PreconditionResult("Jellyfin API Key", False, f"Unreachable ({exc})")
+
+
 def check_preconditions(
     cfg: ArrBootstrapConfig,
     transport: httpx.BaseTransport | None = None,
 ) -> list[PreconditionResult]:
-    """Verify Wave 1 & Wave 2 dependencies before attempting cross-service wiring."""
-    results: list[PreconditionResult] = []
-    client_kwargs: dict[str, Any] = {"timeout": 10.0}
-    if transport is not None:
-        client_kwargs["transport"] = transport
-
-    with httpx.Client(**client_kwargs) as client:
-        # 1. Sonarr API key + reachability
-        if not cfg.sonarr_api_key:
-            results.append(
-                PreconditionResult(
-                    "Sonarr API",
-                    False,
-                    f"Missing <ApiKey> in {format_path(cfg.sonarr_config_xml)} (start sonarr first)",
-                )
-            )
-        else:
-            try:
-                resp = client.get(
-                    f"{cfg.sonarr_url}/api/v3/system/status",
-                    headers={"X-Api-Key": cfg.sonarr_api_key},
-                )
-                if resp.status_code == 200:
-                    ver = resp.json().get("version", "unknown")
-                    results.append(PreconditionResult("Sonarr API", True, f"Reachable (v{ver}) at {cfg.sonarr_url}"))
-                else:
-                    results.append(
-                        PreconditionResult("Sonarr API", False, f"HTTP {resp.status_code} from {cfg.sonarr_url}")
-                    )
-            except (httpx.HTTPError, ValueError) as exc:
-                results.append(PreconditionResult("Sonarr API", False, f"Unreachable ({exc})"))
-
-        # 2. Prowlarr API key + reachability
-        if not cfg.prowlarr_api_key:
-            results.append(
-                PreconditionResult(
-                    "Prowlarr API",
-                    False,
-                    f"Missing <ApiKey> in {format_path(cfg.prowlarr_config_xml)} (start prowlarr first)",
-                )
-            )
-        else:
-            try:
-                resp = client.get(
-                    f"{cfg.prowlarr_url}/api/v1/system/status",
-                    headers={"X-Api-Key": cfg.prowlarr_api_key},
-                )
-                if resp.status_code == 200:
-                    ver = resp.json().get("version", "unknown")
-                    results.append(
-                        PreconditionResult("Prowlarr API", True, f"Reachable (v{ver}) at {cfg.prowlarr_url}")
-                    )
-                else:
-                    results.append(
-                        PreconditionResult("Prowlarr API", False, f"HTTP {resp.status_code} from {cfg.prowlarr_url}")
-                    )
-            except (httpx.HTTPError, ValueError) as exc:
-                results.append(PreconditionResult("Prowlarr API", False, f"Unreachable ({exc})"))
-
-        # 3. qBittorrent reachability + credentials
-        if not cfg.homelab_username or not cfg.homelab_password:
-            results.append(
-                PreconditionResult(
-                    "qBittorrent Auth",
-                    False,
-                    "Missing HOMELAB_USERNAME or HOMELAB_PASSWORD in .env",
-                )
-            )
-        else:
-            try:
-                resp = client.post(
-                    f"{cfg.qbittorrent_url}/api/v2/auth/login",
-                    data={"username": cfg.homelab_username, "password": cfg.homelab_password},
-                )
-                if resp.status_code == 204 or (resp.status_code == 200 and resp.text.strip() == "Ok."):
-                    results.append(
-                        PreconditionResult(
-                            "qBittorrent Auth",
-                            True,
-                            f"Authenticated as '{cfg.homelab_username}' at {cfg.qbittorrent_url}",
-                        )
-                    )
-                else:
-                    results.append(
-                        PreconditionResult(
-                            "qBittorrent Auth",
-                            False,
-                            f"Login rejected at {cfg.qbittorrent_url} (run `auth --apply --services qbittorrent`)",
-                        )
-                    )
-            except httpx.HTTPError as exc:
-                results.append(PreconditionResult("qBittorrent Auth", False, f"Unreachable ({exc})"))
-
-        # 4. Jellyfin reachability + API key
-        if not cfg.jellyfin_api_key:
-            results.append(PreconditionResult("Jellyfin API Key", False, "Missing JELLYFIN_API_KEY in .env"))
-        else:
-            try:
-                jf_auth = (
-                    'MediaBrowser Client="homelab-bootstrap", Device="homelab", '
-                    f'DeviceId="homelab", Version="1.0.0", Token="{cfg.jellyfin_api_key}"'
-                )
-                resp = client.get(
-                    f"{cfg.jellyfin_url}/System/Info",
-                    headers={"Authorization": jf_auth, "X-Emby-Token": cfg.jellyfin_api_key},
-                )
-                if resp.status_code == 200:
-                    results.append(
-                        PreconditionResult("Jellyfin API Key", True, f"Valid token at {cfg.jellyfin_url}")
-                    )
-                else:
-                    results.append(
-                        PreconditionResult(
-                            "Jellyfin API Key",
-                            False,
-                            f"HTTP {resp.status_code} at {cfg.jellyfin_url} (verify JELLYFIN_API_KEY in Jellyfin)",
-                        )
-                    )
-            except httpx.HTTPError as exc:
-                results.append(PreconditionResult("Jellyfin API Key", False, f"Unreachable ({exc})"))
-
-    return results
+    """Verify Wave 1 & Wave 2 dependencies concurrently before cross-service wiring."""
+    with httpx.Client(timeout=_PROBE_TIMEOUT, transport=transport) as client:
+        sonarr_probe = _ServarrProbeSpec(
+            label="Sonarr API",
+            service_slug="sonarr",
+            base_url=cfg.sonarr_url,
+            api_ver="v3",
+            api_key=cfg.sonarr_api_key,
+            config_xml=cfg.sonarr_config_xml,
+        )
+        prowlarr_probe = _ServarrProbeSpec(
+            label="Prowlarr API",
+            service_slug="prowlarr",
+            base_url=cfg.prowlarr_url,
+            api_ver="v1",
+            api_key=cfg.prowlarr_api_key,
+            config_xml=cfg.prowlarr_config_xml,
+        )
+        probes = (
+            lambda: _probe_servarr(client, sonarr_probe),
+            lambda: _probe_servarr(client, prowlarr_probe),
+            lambda: _probe_qbittorrent(client, cfg),
+            lambda: _probe_jellyfin(client, cfg),
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(probes)) as pool:
+            futures = [pool.submit(probe) for probe in probes]
+            return [fut.result() for fut in futures]
 
 
 def _fields_to_map(fields: list[dict[str, Any]]) -> dict[str, Any]:
@@ -327,46 +321,105 @@ def _merge_fields(existing_fields: list[dict[str, Any]], desired: dict[str, Any]
     return updated
 
 
-def reconcile_sonarr_media_management(client: httpx.Client, *, dry_run: bool) -> StepResult:
-    resp = client.get("/api/v3/config/mediamanagement")
+def _unhealthy_sources(client: httpx.Client, api_ver: str) -> set[str]:
+    """Return set of failing health-check source names via read-only GET."""
+    with contextlib.suppress(httpx.HTTPError, ValueError):
+        resp = client.get(f"/api/{api_ver}/health")
+        if resp.status_code == 200:
+            return {
+                str(item.get("source", ""))
+                for item in resp.json()
+                if item.get("type") in {"error", "warning"}
+            }
+    return set()
+
+
+def _reconcile_config(client: httpx.Client, spec: _ConfigSpec, *, dry_run: bool) -> StepResult:
+    """Idempotently reconcile a Servarr `/config/*` dictionary resource."""
+    resp = client.get(spec.endpoint)
     resp.raise_for_status()
-    mm = resp.json()
-    if mm.get("copyUsingHardlinks") is True:
-        return StepResult("Sonarr Hardlinks", False, "copyUsingHardlinks is already enabled")
+    payload = resp.json()
+    diffs = [f"{k}: {payload.get(k)!r} -> {v!r}" for k, v in spec.desired.items() if payload.get(k) != v]
+    if not diffs:
+        return StepResult(spec.step_name, False, spec.ok_summary)
     if not dry_run:
-        mm["copyUsingHardlinks"] = True
-        client.put("/api/v3/config/mediamanagement", json=mm).raise_for_status()
-    return StepResult("Sonarr Hardlinks", True, "copyUsingHardlinks -> True")
+        payload.update(spec.desired)
+        client.put(spec.endpoint, json=payload).raise_for_status()
+    return StepResult(spec.step_name, True, "; ".join(diffs))
+
+
+def _reconcile_provider(
+    client: httpx.Client,
+    spec: _ProviderSpec,
+    *,
+    unhealthy_sources: set[str],
+    dry_run: bool,
+) -> StepResult:
+    """Idempotently upsert a Servarr provider (DownloadClient, Notification, or Application)."""
+    resp = client.get(spec.endpoint)
+    resp.raise_for_status()
+    existing = next((item for item in resp.json() if item.get("implementation") == spec.implementation), None)
+
+    if existing is None:
+        if not dry_run:
+            payload = {
+                "name": spec.resource_name,
+                "implementation": spec.implementation,
+                "configContract": spec.config_contract,
+                **spec.top_level,
+                "fields": [{"name": k, "value": v} for k, v in spec.desired_fields.items()],
+            }
+            client.post(spec.endpoint, json=payload).raise_for_status()
+        return StepResult(spec.step_name, True, spec.create_summary)
+
+    fmap = _fields_to_map(existing.get("fields", []))
+    top_ok = all(existing.get(k) == v for k, v in spec.top_level.items())
+    fields_ok = all(
+        bool(fmap.get(k)) if k == spec.masked_field_name else fmap.get(k) == v
+        for k, v in spec.desired_fields.items()
+    )
+    health_ok = spec.health_sources.isdisjoint(unhealthy_sources)
+
+    if (
+        top_ok
+        and fields_ok
+        and health_ok
+        and (dry_run or client.post(f"{spec.endpoint}/test", json=existing).status_code == 200)
+    ):
+        return StepResult(spec.step_name, False, spec.ok_summary)
+
+    if not dry_run:
+        updated = dict(existing)
+        updated.update(spec.top_level)
+        updated["fields"] = _merge_fields(existing.get("fields", []), spec.desired_fields)
+        client.put(f"{spec.endpoint}/{existing['id']}", json=updated).raise_for_status()
+    return StepResult(spec.step_name, True, spec.update_summary)
+
+
+def reconcile_sonarr_media_management(client: httpx.Client, *, dry_run: bool) -> StepResult:
+    spec = _ConfigSpec(
+        step_name="Sonarr Hardlinks",
+        endpoint="/api/v3/config/mediamanagement",
+        desired={"copyUsingHardlinks": True},
+        ok_summary="copyUsingHardlinks is already enabled",
+    )
+    return _reconcile_config(client, spec, dry_run=dry_run)
 
 
 def reconcile_sonarr_naming(client: httpx.Client, *, dry_run: bool) -> StepResult:
-    resp = client.get("/api/v3/config/naming")
-    resp.raise_for_status()
-    naming = resp.json()
-    changes: list[str] = []
-    if naming.get("renameEpisodes") is not True:
-        changes.append(f"renameEpisodes: {naming.get('renameEpisodes')} -> True")
-        naming["renameEpisodes"] = True
-    if naming.get("seasonFolderFormat") != "Season {season:00}":
-        changes.append(f"seasonFolderFormat: {naming.get('seasonFolderFormat')!r} -> 'Season {{season:00}}'")
-        naming["seasonFolderFormat"] = "Season {season:00}"
-
-    if not changes:
-        return StepResult(
-            "Sonarr Episode Naming",
-            False,
-            "Standard episode format active with renameEpisodes=True and 'Season {season:00}'",
-        )
-    if not dry_run:
-        client.put("/api/v3/config/naming", json=naming).raise_for_status()
-    return StepResult("Sonarr Episode Naming", True, "; ".join(changes))
+    spec = _ConfigSpec(
+        step_name="Sonarr Episode Naming",
+        endpoint="/api/v3/config/naming",
+        desired={"renameEpisodes": True, "seasonFolderFormat": "Season {season:00}"},
+        ok_summary="Standard episode format active with renameEpisodes=True and 'Season {season:00}'",
+    )
+    return _reconcile_config(client, spec, dry_run=dry_run)
 
 
 def reconcile_sonarr_root_folder(client: httpx.Client, tv_root_folder: str, *, dry_run: bool) -> StepResult:
     resp = client.get("/api/v3/rootfolder")
     resp.raise_for_status()
-    folders = resp.json()
-    existing_paths = {str(f.get("path", "")).rstrip("/") for f in folders}
+    existing_paths = {str(f.get("path", "")).rstrip("/") for f in resp.json()}
     target = tv_root_folder.rstrip("/")
     if target in existing_paths:
         return StepResult("Sonarr Root Folder", False, f"Root folder '{target}' already configured")
@@ -376,16 +429,13 @@ def reconcile_sonarr_root_folder(client: httpx.Client, tv_root_folder: str, *, d
 
 
 def reconcile_sonarr_indexer_config(client: httpx.Client, *, dry_run: bool) -> StepResult:
-    resp = client.get("/api/v3/config/indexer")
-    resp.raise_for_status()
-    cfg = resp.json()
-    if cfg.get("rssSyncInterval") == 60:
-        return StepResult("Sonarr RSS Sync", False, "rssSyncInterval is already 60 minutes")
-    old = cfg.get("rssSyncInterval")
-    if not dry_run:
-        cfg["rssSyncInterval"] = 60
-        client.put("/api/v3/config/indexer", json=cfg).raise_for_status()
-    return StepResult("Sonarr RSS Sync", True, f"rssSyncInterval: {old} -> 60 minutes")
+    spec = _ConfigSpec(
+        step_name="Sonarr RSS Sync",
+        endpoint="/api/v3/config/indexer",
+        desired={"rssSyncInterval": 60},
+        ok_summary="rssSyncInterval is already 60 minutes",
+    )
+    return _reconcile_config(client, spec, dry_run=dry_run)
 
 
 def reconcile_sonarr_qbittorrent(
@@ -393,193 +443,117 @@ def reconcile_sonarr_qbittorrent(
     username: str,
     password: str,
     *,
+    unhealthy_sources: set[str] | None = None,
     dry_run: bool,
 ) -> StepResult:
-    resp = client.get("/api/v3/downloadclient")
-    resp.raise_for_status()
-    clients = resp.json()
-    existing = next((c for c in clients if c.get("implementation") == "QBittorrent"), None)
-
-    desired_fields: dict[str, Any] = {
-        "host": "qbittorrent",
-        "port": 8080,
-        "useSsl": False,
-        "username": username,
-        "password": password,
-        "tvCategory": "tv",
-    }
-
-    if existing is None:
-        if not dry_run:
-            payload = {
-                "enable": True,
-                "protocol": "torrent",
-                "priority": 1,
-                "removeCompletedDownloads": False,
-                "removeFailedDownloads": True,
-                "name": "qBittorrent",
-                "implementation": "QBittorrent",
-                "configContract": "QBittorrentSettings",
-                "fields": [{"name": k, "value": v} for k, v in desired_fields.items()],
-            }
-            client.post("/api/v3/downloadclient", json=payload).raise_for_status()
-        return StepResult("Sonarr -> qBittorrent", True, "Create qBittorrent download client (http://qbittorrent:8080)")
-
-    fmap = _fields_to_map(existing.get("fields", []))
-    non_secret_ok = (
-        existing.get("enable") is True
-        and existing.get("removeCompletedDownloads") is False
-        and existing.get("removeFailedDownloads") is True
-        and fmap.get("host") == "qbittorrent"
-        and fmap.get("port") == 8080
-        and fmap.get("useSsl") is False
-        and fmap.get("username") == username
-        and fmap.get("tvCategory") == "tv"
-        and bool(fmap.get("password"))
+    spec = _ProviderSpec(
+        step_name="Sonarr -> qBittorrent",
+        endpoint="/api/v3/downloadclient",
+        health_sources=frozenset({"DownloadClientCheck", "DownloadClientStatusCheck"}),
+        implementation="QBittorrent",
+        config_contract="QBittorrentSettings",
+        resource_name="qBittorrent",
+        top_level={
+            "enable": True,
+            "protocol": "torrent",
+            "priority": 1,
+            "removeCompletedDownloads": False,
+            "removeFailedDownloads": True,
+        },
+        desired_fields={
+            "host": "qbittorrent",
+            "port": 8080,
+            "useSsl": False,
+            "username": username,
+            "password": password,
+            "tvCategory": "tv",
+        },
+        masked_field_name="password",
+        create_summary="Create qBittorrent download client (http://qbittorrent:8080)",
+        ok_summary="qBittorrent client already configured and verified",
+        update_summary="Update qBittorrent download client settings/credentials",
     )
-    if non_secret_ok:
-        test_resp = client.post("/api/v3/downloadclient/test", json=existing)
-        if test_resp.status_code == 200:
-            return StepResult("Sonarr -> qBittorrent", False, "qBittorrent client already configured and verified")
-
-    if not dry_run:
-        updated = dict(existing)
-        updated["enable"] = True
-        updated["removeCompletedDownloads"] = False
-        updated["removeFailedDownloads"] = True
-        updated["fields"] = _merge_fields(existing.get("fields", []), desired_fields)
-        client.put(f"/api/v3/downloadclient/{existing['id']}", json=updated).raise_for_status()
-    return StepResult("Sonarr -> qBittorrent", True, "Update qBittorrent download client settings/credentials")
+    return _reconcile_provider(client, spec, unhealthy_sources=unhealthy_sources or set(), dry_run=dry_run)
 
 
 def reconcile_sonarr_jellyfin(
     client: httpx.Client,
     jellyfin_api_key: str,
     *,
+    unhealthy_sources: set[str] | None = None,
     dry_run: bool,
 ) -> StepResult:
-    resp = client.get("/api/v3/notification")
-    resp.raise_for_status()
-    notifs = resp.json()
-    existing = next((n for n in notifs if n.get("implementation") == "MediaBrowser"), None)
-
-    desired_fields: dict[str, Any] = {
-        "host": "jellyfin",
-        "port": 8096,
-        "useSsl": False,
-        "apiKey": jellyfin_api_key,
-        "notify": False,
-        "updateLibrary": True,
-    }
-    desired_triggers: dict[str, bool] = {
-        "onGrab": False,
-        "onDownload": True,
-        "onUpgrade": True,
-        "onRename": True,
-        "onSeriesAdd": False,
-        "onSeriesDelete": True,
-        "onEpisodeFileDelete": True,
-        "onEpisodeFileDeleteForUpgrade": True,
-        "onHealthIssue": False,
-        "onHealthRestored": False,
-        "onApplicationUpdate": False,
-        "onManualInteractionRequired": False,
-    }
-
-    if existing is None:
-        if not dry_run:
-            payload = {
-                "name": "Jellyfin",
-                "implementation": "MediaBrowser",
-                "configContract": "MediaBrowserSettings",
-                **desired_triggers,
-                "fields": [{"name": k, "value": v} for k, v in desired_fields.items()],
-            }
-            client.post("/api/v3/notification", json=payload).raise_for_status()
-        return StepResult("Sonarr -> Jellyfin", True, "Create Jellyfin Connect notification (http://jellyfin:8096)")
-
-    fmap = _fields_to_map(existing.get("fields", []))
-    triggers_ok = all(existing.get(k) == v for k, v in desired_triggers.items())
-    non_secret_ok = (
-        triggers_ok
-        and fmap.get("host") == "jellyfin"
-        and fmap.get("port") == 8096
-        and fmap.get("useSsl") is False
-        and fmap.get("updateLibrary") is True
-        and bool(fmap.get("apiKey"))
+    spec = _ProviderSpec(
+        step_name="Sonarr -> Jellyfin",
+        endpoint="/api/v3/notification",
+        health_sources=frozenset({"NotificationStatusCheck"}),
+        implementation="MediaBrowser",
+        config_contract="MediaBrowserSettings",
+        resource_name="Jellyfin",
+        top_level={
+            "onGrab": False,
+            "onDownload": True,
+            "onUpgrade": True,
+            "onRename": True,
+            "onSeriesAdd": False,
+            "onSeriesDelete": True,
+            "onEpisodeFileDelete": True,
+            "onEpisodeFileDeleteForUpgrade": True,
+            "onHealthIssue": False,
+            "onHealthRestored": False,
+            "onApplicationUpdate": False,
+            "onManualInteractionRequired": False,
+        },
+        desired_fields={
+            "host": "jellyfin",
+            "port": 8096,
+            "useSsl": False,
+            "apiKey": jellyfin_api_key,
+            "notify": False,
+            "updateLibrary": True,
+        },
+        masked_field_name="apiKey",
+        create_summary="Create Jellyfin Connect notification (http://jellyfin:8096)",
+        ok_summary="Jellyfin Connect already configured and verified",
+        update_summary="Update Jellyfin Connect notification settings/token",
     )
-    if non_secret_ok:
-        test_resp = client.post("/api/v3/notification/test", json=existing)
-        if test_resp.status_code == 200:
-            return StepResult("Sonarr -> Jellyfin", False, "Jellyfin Connect already configured and verified")
-
-    if not dry_run:
-        updated = dict(existing)
-        updated.update(desired_triggers)
-        updated["fields"] = _merge_fields(existing.get("fields", []), desired_fields)
-        client.put(f"/api/v3/notification/{existing['id']}", json=updated).raise_for_status()
-    return StepResult("Sonarr -> Jellyfin", True, "Update Jellyfin Connect notification settings/token")
+    return _reconcile_provider(client, spec, unhealthy_sources=unhealthy_sources or set(), dry_run=dry_run)
 
 
 def reconcile_prowlarr_sonarr_app(
     client: httpx.Client,
     sonarr_api_key: str,
     *,
+    unhealthy_sources: set[str] | None = None,
     dry_run: bool,
 ) -> StepResult:
-    resp = client.get("/api/v1/applications")
-    resp.raise_for_status()
-    apps = resp.json()
-    existing = next((a for a in apps if a.get("implementation") == "Sonarr"), None)
-
-    desired_fields: dict[str, Any] = {
-        "prowlarrUrl": "http://prowlarr:9696",
-        "baseUrl": "http://sonarr:8989",
-        "apiKey": sonarr_api_key,
-        "syncCategories": SYNC_CATEGORIES,
-        "animeSyncCategories": ANIME_SYNC_CATEGORIES,
-    }
-
-    if existing is None:
-        if not dry_run:
-            payload = {
-                "name": "Sonarr",
-                "syncLevel": "fullSync",
-                "implementation": "Sonarr",
-                "configContract": "SonarrSettings",
-                "fields": [{"name": k, "value": v} for k, v in desired_fields.items()],
-            }
-            client.post("/api/v1/applications", json=payload).raise_for_status()
-        return StepResult("Prowlarr -> Sonarr", True, "Link Sonarr application in Prowlarr (fullSync)")
-
-    fmap = _fields_to_map(existing.get("fields", []))
-    non_secret_ok = (
-        existing.get("syncLevel") == "fullSync"
-        and fmap.get("prowlarrUrl") == "http://prowlarr:9696"
-        and fmap.get("baseUrl") == "http://sonarr:8989"
-        and fmap.get("syncCategories") == SYNC_CATEGORIES
-        and fmap.get("animeSyncCategories") == ANIME_SYNC_CATEGORIES
-        and bool(fmap.get("apiKey"))
+    spec = _ProviderSpec(
+        step_name="Prowlarr -> Sonarr",
+        endpoint="/api/v1/applications",
+        health_sources=frozenset({"ApplicationStatusCheck", "ApplicationCheck"}),
+        implementation="Sonarr",
+        config_contract="SonarrSettings",
+        resource_name="Sonarr",
+        top_level={"syncLevel": "fullSync"},
+        desired_fields={
+            "prowlarrUrl": "http://prowlarr:9696",
+            "baseUrl": "http://sonarr:8989",
+            "apiKey": sonarr_api_key,
+            "syncCategories": SYNC_CATEGORIES,
+            "animeSyncCategories": ANIME_SYNC_CATEGORIES,
+        },
+        masked_field_name="apiKey",
+        create_summary="Link Sonarr application in Prowlarr (fullSync)",
+        ok_summary="Sonarr application sync already configured and verified",
+        update_summary="Update Sonarr application sync settings/API key",
     )
-    if non_secret_ok:
-        test_resp = client.post("/api/v1/applications/test", json=existing)
-        if test_resp.status_code == 200:
-            return StepResult("Prowlarr -> Sonarr", False, "Sonarr application sync already configured and verified")
-
-    if not dry_run:
-        updated = dict(existing)
-        updated["syncLevel"] = "fullSync"
-        updated["fields"] = _merge_fields(existing.get("fields", []), desired_fields)
-        client.put(f"/api/v1/applications/{existing['id']}", json=updated).raise_for_status()
-    return StepResult("Prowlarr -> Sonarr", True, "Update Sonarr application sync settings/API key")
+    return _reconcile_provider(client, spec, unhealthy_sources=unhealthy_sources or set(), dry_run=dry_run)
 
 
 def reconcile_prowlarr_nyaa_indexer(client: httpx.Client, *, dry_run: bool) -> StepResult:
     resp = client.get("/api/v1/indexer")
     resp.raise_for_status()
-    indexers = resp.json()
-    existing = next((i for i in indexers if i.get("definitionName") == "nyaasi"), None)
-    if existing is not None:
+    if any(i.get("definitionName") == "nyaasi" for i in resp.json()):
         return StepResult("Prowlarr -> Nyaa.si", False, "Nyaa.si indexer already present in Prowlarr")
 
     if not dry_run:
@@ -588,15 +562,78 @@ def reconcile_prowlarr_nyaa_indexer(client: httpx.Client, *, dry_run: bool) -> S
         template = next((s for s in schema_resp.json() if s.get("definitionName") == "nyaasi"), None)
         if template is None:
             raise RuntimeError("Prowlarr indexer schema did not contain 'nyaasi'")
-        payload = dict(template)
-        payload["name"] = "Nyaa.si"
-        payload["enable"] = True
-        payload["appProfileId"] = payload.get("appProfileId") or 1
-        payload["priority"] = payload.get("priority") or 25
+        payload = {
+            **template,
+            "name": "Nyaa.si",
+            "enable": True,
+            "appProfileId": template.get("appProfileId") or 1,
+            "priority": template.get("priority") or 25,
+        }
         client.post("/api/v1/indexer", json=payload).raise_for_status()
         client.post("/api/v1/command", json={"name": "ApplicationIndexerSync"}).raise_for_status()
 
     return StepResult("Prowlarr -> Nyaa.si", True, "Add Nyaa.si indexer and trigger ApplicationIndexerSync")
+
+
+def _run_sonarr_track(
+    cfg: ArrBootstrapConfig,
+    *,
+    dry_run: bool,
+    transport: httpx.BaseTransport | None,
+) -> list[StepResult]:
+    assert cfg.sonarr_api_key is not None
+    with httpx.Client(
+        base_url=cfg.sonarr_url,
+        headers={"X-Api-Key": cfg.sonarr_api_key},
+        timeout=_RECONCILE_TIMEOUT,
+        transport=transport,
+    ) as client:
+        unhealthy = _unhealthy_sources(client, "v3")
+        return [
+            reconcile_sonarr_media_management(client, dry_run=dry_run),
+            reconcile_sonarr_naming(client, dry_run=dry_run),
+            reconcile_sonarr_root_folder(client, cfg.tv_root_folder, dry_run=dry_run),
+            reconcile_sonarr_indexer_config(client, dry_run=dry_run),
+            reconcile_sonarr_qbittorrent(
+                client,
+                cfg.homelab_username,
+                cfg.homelab_password,
+                unhealthy_sources=unhealthy,
+                dry_run=dry_run,
+            ),
+            reconcile_sonarr_jellyfin(
+                client,
+                cfg.jellyfin_api_key,
+                unhealthy_sources=unhealthy,
+                dry_run=dry_run,
+            ),
+        ]
+
+
+def _run_prowlarr_track(
+    cfg: ArrBootstrapConfig,
+    *,
+    dry_run: bool,
+    transport: httpx.BaseTransport | None,
+) -> list[StepResult]:
+    assert cfg.prowlarr_api_key is not None
+    assert cfg.sonarr_api_key is not None
+    with httpx.Client(
+        base_url=cfg.prowlarr_url,
+        headers={"X-Api-Key": cfg.prowlarr_api_key},
+        timeout=_RECONCILE_TIMEOUT,
+        transport=transport,
+    ) as client:
+        unhealthy = _unhealthy_sources(client, "v1")
+        return [
+            reconcile_prowlarr_sonarr_app(
+                client,
+                cfg.sonarr_api_key,
+                unhealthy_sources=unhealthy,
+                dry_run=dry_run,
+            ),
+            reconcile_prowlarr_nyaa_indexer(client, dry_run=dry_run),
+        ]
 
 
 def run_reconciliation(
@@ -605,50 +642,193 @@ def run_reconciliation(
     dry_run: bool,
     transport: httpx.BaseTransport | None = None,
 ) -> list[StepResult]:
-    """Run all Sonarr and Prowlarr bootstrap steps in order."""
+    """Run Sonarr and Prowlarr bootstrap tracks concurrently and return ordered results."""
     if not cfg.sonarr_api_key or not cfg.prowlarr_api_key:
         raise RuntimeError("Sonarr and Prowlarr API keys are required before reconciliation")
 
-    sonarr_kwargs: dict[str, Any] = {
-        "base_url": cfg.sonarr_url,
-        "headers": {"X-Api-Key": cfg.sonarr_api_key},
-        "timeout": 20.0,
-    }
-    prowlarr_kwargs: dict[str, Any] = {
-        "base_url": cfg.prowlarr_url,
-        "headers": {"X-Api-Key": cfg.prowlarr_api_key},
-        "timeout": 20.0,
-    }
-    if transport is not None:
-        sonarr_kwargs["transport"] = transport
-        prowlarr_kwargs["transport"] = transport
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        s_fut = pool.submit(_run_sonarr_track, cfg, dry_run=dry_run, transport=transport)
+        p_fut = pool.submit(_run_prowlarr_track, cfg, dry_run=dry_run, transport=transport)
+        return [*s_fut.result(), *p_fut.result()]
 
-    results: list[StepResult] = []
-    with httpx.Client(**sonarr_kwargs) as s_client:
-        results.append(reconcile_sonarr_media_management(s_client, dry_run=dry_run))
-        results.append(reconcile_sonarr_naming(s_client, dry_run=dry_run))
-        results.append(reconcile_sonarr_root_folder(s_client, cfg.tv_root_folder, dry_run=dry_run))
-        results.append(reconcile_sonarr_indexer_config(s_client, dry_run=dry_run))
-        results.append(
-            reconcile_sonarr_qbittorrent(
-                s_client,
-                cfg.homelab_username,
-                cfg.homelab_password,
-                dry_run=dry_run,
-            )
+
+# ==============================================================================
+# CLI Output Helpers & Entrypoint
+# ==============================================================================
+
+
+def _render_info_table(cfg: ArrBootstrapConfig, preconditions: list[PreconditionResult]) -> int:
+    table = Table(title="Sonarr & Prowlarr Bootstrap Diagnostics")
+    table.add_column("Property", style="cyan", no_wrap=True)
+    table.add_column("Value", style="green")
+    rows = (
+        ("Homelab Directory", format_path(cfg.homelab_dir)),
+        (".env File", format_path(cfg.env_file)),
+        ("MEDIA_DIR", cfg.media_dir),
+        ("TV Root Folder", cfg.tv_root_folder),
+        ("Sonarr URL", cfg.sonarr_url),
+        ("Sonarr API Key", mask_secret(cfg.sonarr_api_key)),
+        ("Prowlarr URL", cfg.prowlarr_url),
+        ("Prowlarr API Key", mask_secret(cfg.prowlarr_api_key)),
+        ("qBittorrent URL", cfg.qbittorrent_url),
+        ("Jellyfin URL", cfg.jellyfin_url),
+        ("Jellyfin API Key", mask_secret(cfg.jellyfin_api_key)),
+    )
+    for label, val in rows:
+        table.add_row(label, val)
+    for pre in preconditions:
+        status_str = f"[bold green]OK[/] — {pre.detail}" if pre.ok else f"[bold red]FAIL[/] — {pre.detail}"
+        table.add_row(f"Precondition: {pre.name}", status_str)
+    console.print(table)
+    return 0 if all(p.ok for p in preconditions) else 1
+
+
+def _render_execution(
+    cfg: ArrBootstrapConfig,
+    preconditions: list[PreconditionResult],
+    *,
+    dry_run: bool,
+) -> int:
+    mode_label = "[bold yellow](DRY RUN)[/]" if dry_run else "[bold green](APPLY)[/]"
+    prefix = "[bold cyan]\\[sonarr/bootstrap][/]"
+    console.print(f"{prefix} {mode_label} Bootstrapping Sonarr + Prowlarr")
+    console.print(f"{prefix} TV Root Folder: [magenta]{cfg.tv_root_folder}[/]\n")
+
+    console.print("[bold]Preconditions:[/]")
+    for pre in preconditions:
+        icon = "[bold green]✓[/]" if pre.ok else "[bold red]✗[/]"
+        console.print(f"  {icon} [cyan]{pre.name}:[/] {pre.detail}")
+    console.print()
+
+    if not all(p.ok for p in preconditions):
+        console.print("[bold red]Aborting: upstream preconditions failed. Resolve the items above first.[/]")
+        return 1
+
+    steps = run_reconciliation(cfg, dry_run=dry_run)
+    changes = sum(1 for s in steps if s.changed)
+    console.print("[bold]Reconciliation Steps:[/]")
+    for step in steps:
+        if step.changed:
+            icon = "[bold yellow]~[/]" if dry_run else "[bold green]✓[/]"
+            verb = "Would apply" if dry_run else "Applied"
+            console.print(f"  {icon} [cyan]{step.name}:[/] {verb} — {step.summary}")
+        else:
+            console.print(f"  [bold green]✓[/] [cyan]{step.name}:[/] {step.summary}")
+
+    if changes == 0:
+        console.print("\n[bold green]Sonarr and Prowlarr are fully configured and verified. No changes needed.[/]")
+    elif dry_run:
+        console.print(
+            "\n[bold yellow]Dry-run complete. Re-run with [bold green]--apply[/bold green] to commit changes.[/]"
         )
-        results.append(reconcile_sonarr_jellyfin(s_client, cfg.jellyfin_api_key, dry_run=dry_run))
+    else:
+        console.print(f"\n[bold green]Applied {changes} bootstrap change(s) across Sonarr and Prowlarr.[/]")
+    return 0
 
-    with httpx.Client(**prowlarr_kwargs) as p_client:
-        results.append(reconcile_prowlarr_sonarr_app(p_client, cfg.sonarr_api_key, dry_run=dry_run))
-        results.append(reconcile_prowlarr_nyaa_indexer(p_client, dry_run=dry_run))
 
-    return results
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Sonarr & Prowlarr Inter-Service Bootstrap Manager")
+    parser.add_argument(
+        "-a",
+        "--apply",
+        action="store_true",
+        help="Apply changes to Sonarr and Prowlarr via REST API (default: dry-run preview)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview changes without modifying services (default behavior)",
+    )
+    parser.add_argument(
+        "--info",
+        action="store_true",
+        help="Print diagnostic configuration and upstream precondition table",
+    )
+    parser.add_argument("-t", "--test", action="store_true", help="Run built-in unit test suite and exit")
+    parser.add_argument("--homelab-dir", type=Path, default=None, help="Path to homelab directory")
+    parser.add_argument("--env-file", type=Path, default=None, help="Path to homelab .env file")
+    return parser
+
+
+def main() -> int:
+    args = _build_parser().parse_args()
+    if args.test:
+        return run_tests()
+    cfg = load_bootstrap_config(homelab_dir=args.homelab_dir, env_file=args.env_file)
+    preconditions = check_preconditions(cfg)
+    if args.info:
+        return _render_info_table(cfg, preconditions)
+    return _render_execution(cfg, preconditions, dry_run=not args.apply)
 
 
 # ==============================================================================
 # Unit Test Suite
 # ==============================================================================
+
+
+class _FakeServarrServer:
+    """In-memory fake for Sonarr + Prowlarr REST endpoints used by unit tests."""
+
+    def __init__(self) -> None:
+        self.configs: dict[str, dict[str, Any]] = {
+            "/api/v3/config/mediamanagement": {"copyUsingHardlinks": False},
+            "/api/v3/config/naming": {
+                "renameEpisodes": False,
+                "seasonFolderFormat": "Season {season}",
+                "standardEpisodeFormat": "{Series Title} - S{season:00}E{episode:00} - {Episode Title}",
+            },
+            "/api/v3/config/indexer": {"rssSyncInterval": 15},
+        }
+        self.lists: dict[str, list[dict[str, Any]]] = {
+            "/api/v3/rootfolder": [],
+            "/api/v3/downloadclient": [],
+            "/api/v3/notification": [],
+            "/api/v1/applications": [],
+            "/api/v1/indexer": [],
+        }
+        self.health: dict[str, list[dict[str, Any]]] = {"/api/v3/health": [], "/api/v1/health": []}
+        self.commands: list[dict[str, Any]] = []
+        self.test_calls = 0
+
+    def handle(self, req: httpx.Request) -> httpx.Response:
+        path, method = req.url.path, req.method
+        if path in self.configs:
+            if method == "PUT":
+                self.configs[path] = json.loads(req.content)
+            return httpx.Response(200, json=self.configs[path])
+        if path in self.health:
+            return httpx.Response(200, json=self.health[path])
+        if path.endswith("/test"):
+            self.test_calls += 1
+            return httpx.Response(200, json={})
+        if path == "/api/v1/indexer/schema":
+            return httpx.Response(200, json=[{"definitionName": "nyaasi", "fields": []}])
+        if path == "/api/v1/command" and method == "POST":
+            self.commands.append(json.loads(req.content))
+            return httpx.Response(201, json={})
+        return self._handle_collection(path, method, req)
+
+    def _handle_collection(self, path: str, method: str, req: httpx.Request) -> httpx.Response:
+        if path in self.lists:
+            if method == "GET":
+                return httpx.Response(200, json=self.lists[path])
+            if method == "POST":
+                body = json.loads(req.content)
+                body["id"] = len(self.lists[path]) + 1
+                for field in body.get("fields", []):
+                    if field["name"] in {"password", "apiKey"}:
+                        field["value"] = "********"
+                self.lists[path].append(body)
+                return httpx.Response(201, json=body)
+        base, _, raw_id = path.rpartition("/")
+        if method == "PUT" and base in self.lists and raw_id.isdigit():
+            body = json.loads(req.content)
+            for field in body.get("fields", []):
+                if field["name"] in {"password", "apiKey"}:
+                    field["value"] = "********"
+            self.lists[base] = [body if item["id"] == int(raw_id) else item for item in self.lists[base]]
+            return httpx.Response(202, json=body)
+        return httpx.Response(404)
 
 
 class TestBootstrapArr(unittest.TestCase):
@@ -698,140 +878,71 @@ class TestBootstrapArr(unittest.TestCase):
             os.environ.clear()
             os.environ.update(old_env)
 
+    def test_corrupted_xml_and_empty_env_handled_gracefully(self) -> None:
+        (self.homelab_dir / "sonarr" / "config" / "config.xml").write_text("<<not-xml", encoding="utf-8")
+        (self.homelab_dir / ".env").write_text("", encoding="utf-8")
+        assert read_xml_api_key(self.homelab_dir / "sonarr" / "config" / "config.xml") is None
+        assert parse_env_file(self.homelab_dir / ".env") == {}
+
     def test_preconditions_pass_and_fail_cleanly(self) -> None:
         cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
-
-        def ok_handler(req: httpx.Request) -> httpx.Response:
-            if req.url.path == "/api/v3/system/status":
-                return httpx.Response(200, json={"version": "4.0.0"})
-            if req.url.path == "/api/v1/system/status":
-                return httpx.Response(200, json={"version": "1.0.0"})
-            if req.url.path == "/api/v2/auth/login":
-                return httpx.Response(200, text="Ok.")
-            if req.url.path == "/System/Info":
-                return httpx.Response(200, json={"ServerName": "JF"})
-            return httpx.Response(404)
-
-        checks = check_preconditions(cfg, transport=httpx.MockTransport(ok_handler))
+        ok_routes: dict[str, httpx.Response] = {
+            "/api/v3/system/status": httpx.Response(200, json={"version": "4.0.0"}),
+            "/api/v1/system/status": httpx.Response(200, json={"version": "1.0.0"}),
+            "/api/v2/auth/login": httpx.Response(200, text="Ok."),
+            "/System/Info": httpx.Response(200, json={"ServerName": "JF"}),
+        }
+        checks = check_preconditions(
+            cfg,
+            transport=httpx.MockTransport(lambda r: ok_routes.get(r.url.path, httpx.Response(404))),
+        )
+        assert [c.name for c in checks] == ["Sonarr API", "Prowlarr API", "qBittorrent Auth", "Jellyfin API Key"]
         assert all(c.ok for c in checks)
 
-        def fail_qbit_handler(req: httpx.Request) -> httpx.Response:
-            if req.url.path == "/api/v2/auth/login":
-                return httpx.Response(200, text="Fails.")
-            return ok_handler(req)
-
-        checks_fail = check_preconditions(cfg, transport=httpx.MockTransport(fail_qbit_handler))
+        fail_routes = {**ok_routes, "/api/v2/auth/login": httpx.Response(200, text="Fails.")}
+        checks_fail = check_preconditions(
+            cfg,
+            transport=httpx.MockTransport(lambda r: fail_routes.get(r.url.path, httpx.Response(404))),
+        )
         qbit_res = next(c for c in checks_fail if c.name == "qBittorrent Auth")
         assert not qbit_res.ok
         assert "auth --apply --services qbittorrent" in qbit_res.detail
 
-    def test_reconciliation_dry_run_apply_and_idempotent_rerun(self) -> None:
+    def test_reconciliation_dry_run_is_pure_get_and_apply_is_idempotent(self) -> None:
         cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
-        state: dict[str, Any] = {
-            "mm": {"copyUsingHardlinks": False},
-            "naming": {
-                "renameEpisodes": False,
-                "seasonFolderFormat": "Season {season}",
-                "standardEpisodeFormat": "{Series Title} - S{season:00}E{episode:00} - {Episode Title}",
-            },
-            "rootfolders": [],
-            "indexer_cfg": {"rssSyncInterval": 15},
-            "downloadclients": [],
-            "notifications": [],
-            "apps": [],
-            "indexers": [],
-            "commands": [],
-        }
-
-        def handler(req: httpx.Request) -> httpx.Response:
-            p, m = req.url.path, req.method
-            if p == "/api/v3/config/mediamanagement":
-                if m == "PUT":
-                    state["mm"] = json.loads(req.content)
-                return httpx.Response(200, json=state["mm"])
-            if p == "/api/v3/config/naming":
-                if m == "PUT":
-                    state["naming"] = json.loads(req.content)
-                return httpx.Response(200, json=state["naming"])
-            if p == "/api/v3/rootfolder":
-                if m == "POST":
-                    body = json.loads(req.content)
-                    state["rootfolders"].append({"id": 1, "path": body["path"]})
-                    return httpx.Response(201, json=state["rootfolders"][-1])
-                return httpx.Response(200, json=state["rootfolders"])
-            if p == "/api/v3/config/indexer":
-                if m == "PUT":
-                    state["indexer_cfg"] = json.loads(req.content)
-                return httpx.Response(200, json=state["indexer_cfg"])
-            if p == "/api/v3/downloadclient":
-                if m == "POST":
-                    body = json.loads(req.content)
-                    body["id"] = 1
-                    for f in body["fields"]:
-                        if f["name"] == "password":
-                            f["value"] = "********"
-                    state["downloadclients"].append(body)
-                    return httpx.Response(201, json=body)
-                return httpx.Response(200, json=state["downloadclients"])
-            if p == "/api/v3/downloadclient/test":
-                return httpx.Response(200, json={})
-            if p == "/api/v3/notification":
-                if m == "POST":
-                    body = json.loads(req.content)
-                    body["id"] = 1
-                    for f in body["fields"]:
-                        if f["name"] == "apiKey":
-                            f["value"] = "********"
-                    state["notifications"].append(body)
-                    return httpx.Response(201, json=body)
-                return httpx.Response(200, json=state["notifications"])
-            if p == "/api/v3/notification/test":
-                return httpx.Response(200, json={})
-            if p == "/api/v1/applications":
-                if m == "POST":
-                    body = json.loads(req.content)
-                    body["id"] = 1
-                    for f in body["fields"]:
-                        if f["name"] == "apiKey":
-                            f["value"] = "********"
-                    state["apps"].append(body)
-                    return httpx.Response(201, json=body)
-                return httpx.Response(200, json=state["apps"])
-            if p == "/api/v1/applications/test":
-                return httpx.Response(200, json={})
-            if p == "/api/v1/indexer":
-                if m == "POST":
-                    body = json.loads(req.content)
-                    body["id"] = 1
-                    state["indexers"].append(body)
-                    return httpx.Response(201, json=body)
-                return httpx.Response(200, json=state["indexers"])
-            if p == "/api/v1/indexer/schema":
-                return httpx.Response(200, json=[{"definitionName": "nyaasi", "fields": []}])
-            if p == "/api/v1/command" and m == "POST":
-                state["commands"].append(json.loads(req.content))
-                return httpx.Response(201, json={})
-            return httpx.Response(404)
-
-        transport = httpx.MockTransport(handler)
+        server = _FakeServarrServer()
+        transport = httpx.MockTransport(server.handle)
 
         # 1. Dry-run reports all 8 changes without mutating state
         dry_res = run_reconciliation(cfg, dry_run=True, transport=transport)
         assert len(dry_res) == 8
         assert all(r.changed for r in dry_res)
-        assert state["rootfolders"] == []
+        assert server.lists["/api/v3/rootfolder"] == []
+        assert server.test_calls == 0
 
         # 2. Apply mutates all 8 resources
         apply_res = run_reconciliation(cfg, dry_run=False, transport=transport)
         assert all(r.changed for r in apply_res)
-        assert state["rootfolders"][0]["path"] == cfg.tv_root_folder
-        assert state["naming"]["seasonFolderFormat"] == "Season {season:00}"
-        assert state["naming"]["renameEpisodes"]
-        assert len(state["commands"]) == 1
+        assert server.lists["/api/v3/rootfolder"][0]["path"] == cfg.tv_root_folder
+        assert server.configs["/api/v3/config/naming"]["seasonFolderFormat"] == "Season {season:00}"
+        assert server.configs["/api/v3/config/naming"]["renameEpisodes"] is True
+        assert len(server.commands) == 1
 
-        # 3. Re-run is completely idempotent (0 changes)
+        # 3. Subsequent dry-run makes 0 POST /test calls and reports 0 changes
+        dry_after = run_reconciliation(cfg, dry_run=True, transport=transport)
+        assert all(not r.changed for r in dry_after)
+        assert server.test_calls == 0
+
+        # 4. Subsequent --apply runs /test verification and makes 0 mutations
         rerun_res = run_reconciliation(cfg, dry_run=False, transport=transport)
         assert all(not r.changed for r in rerun_res)
+        assert server.test_calls == 3
+
+        # 5. Health warning triggers drift detection in dry-run
+        server.health["/api/v3/health"] = [{"source": "DownloadClientCheck", "type": "error"}]
+        unhealthy_dry = run_reconciliation(cfg, dry_run=True, transport=transport)
+        qbit_step = next(s for s in unhealthy_dry if s.name == "Sonarr -> qBittorrent")
+        assert qbit_step.changed is True
 
 
 def run_tests() -> int:
@@ -839,122 +950,6 @@ def run_tests() -> int:
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     return 0 if result.wasSuccessful() else 1
-
-
-# ==============================================================================
-# CLI Entrypoint
-# ==============================================================================
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Sonarr & Prowlarr Inter-Service Bootstrap Manager",
-    )
-    parser.add_argument(
-        "-a",
-        "--apply",
-        action="store_true",
-        help="Apply changes to Sonarr and Prowlarr via REST API (default: dry-run preview)",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Preview changes without modifying services (default behavior)",
-    )
-    parser.add_argument(
-        "--info",
-        action="store_true",
-        help="Print diagnostic configuration and upstream precondition table",
-    )
-    parser.add_argument(
-        "-t",
-        "--test",
-        action="store_true",
-        help="Run built-in unit test suite and exit",
-    )
-    parser.add_argument(
-        "--homelab-dir",
-        type=Path,
-        default=None,
-        help="Path to homelab directory (default: auto-detected)",
-    )
-    parser.add_argument(
-        "--env-file",
-        type=Path,
-        default=None,
-        help="Path to homelab .env file (default: auto-detected)",
-    )
-
-    args = parser.parse_args()
-    if args.test:
-        return run_tests()
-
-    cfg = load_bootstrap_config(homelab_dir=args.homelab_dir, env_file=args.env_file)
-    preconditions = check_preconditions(cfg)
-
-    if args.info:
-        table = Table(title="Sonarr & Prowlarr Bootstrap Diagnostics")
-        table.add_column("Property", style="cyan", no_wrap=True)
-        table.add_column("Value", style="green")
-        table.add_row("Homelab Directory", format_path(cfg.homelab_dir))
-        table.add_row(".env File", format_path(cfg.env_file))
-        table.add_row("MEDIA_DIR", cfg.media_dir)
-        table.add_row("TV Root Folder", cfg.tv_root_folder)
-        table.add_row("Sonarr URL", cfg.sonarr_url)
-        table.add_row("Sonarr API Key", mask_secret(cfg.sonarr_api_key))
-        table.add_row("Prowlarr URL", cfg.prowlarr_url)
-        table.add_row("Prowlarr API Key", mask_secret(cfg.prowlarr_api_key))
-        table.add_row("qBittorrent URL", cfg.qbittorrent_url)
-        table.add_row("Jellyfin URL", cfg.jellyfin_url)
-        table.add_row("Jellyfin API Key", mask_secret(cfg.jellyfin_api_key))
-        for pre in preconditions:
-            status_str = f"[bold green]OK[/] — {pre.detail}" if pre.ok else f"[bold red]FAIL[/] — {pre.detail}"
-            table.add_row(f"Precondition: {pre.name}", status_str)
-        console.print(table)
-        return 0 if all(p.ok for p in preconditions) else 1
-
-    is_dry_run = not args.apply
-    mode_label = "[bold yellow](DRY RUN)[/]" if is_dry_run else "[bold green](APPLY)[/]"
-    prefix = "[bold cyan]\\[sonarr/bootstrap][/]"
-    console.print(f"{prefix} {mode_label} Bootstrapping Sonarr + Prowlarr")
-    console.print(f"{prefix} TV Root Folder: [magenta]{cfg.tv_root_folder}[/]\n")
-
-    console.print("[bold]Preconditions:[/]")
-    failed_pre = False
-    for pre in preconditions:
-        if pre.ok:
-            console.print(f"  [bold green]✓[/] [cyan]{pre.name}:[/] {pre.detail}")
-        else:
-            console.print(f"  [bold red]✗[/] [cyan]{pre.name}:[/] {pre.detail}")
-            failed_pre = True
-    console.print()
-
-    if failed_pre:
-        console.print("[bold red]Aborting: upstream preconditions failed. Resolve the items above first.[/]")
-        return 1
-
-    steps = run_reconciliation(cfg, dry_run=is_dry_run)
-    changes = 0
-    console.print("[bold]Reconciliation Steps:[/]")
-    for step in steps:
-        if step.changed:
-            changes += 1
-            icon = "[bold yellow]~[/]" if is_dry_run else "[bold green]✓[/]"
-            verb = "Would apply" if is_dry_run else "Applied"
-            console.print(f"  {icon} [cyan]{step.name}:[/] {verb} — {step.summary}")
-        else:
-            console.print(f"  [bold green]✓[/] [cyan]{step.name}:[/] {step.summary}")
-
-    if changes == 0:
-        console.print("\n[bold green]Sonarr and Prowlarr are fully configured and verified. No changes needed.[/]")
-    elif is_dry_run:
-        console.print(
-            "\n[bold yellow]Dry-run complete. Re-run with [bold green]--apply[/bold green] to commit changes.[/]"
-        )
-    else:
-        console.print(f"\n[bold green]Applied {changes} bootstrap change(s) across Sonarr and Prowlarr.[/]")
-
-    return 0
 
 
 if __name__ == "__main__":
