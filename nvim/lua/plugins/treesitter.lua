@@ -27,7 +27,9 @@ return {
       vim.api.nvim_create_autocmd("FileType", {
         callback = function(args)
           local ok = pcall(vim.treesitter.start, args.buf)
-          if ok then
+          local lang = vim.treesitter.language.get_lang(args.match) or args.match
+          -- Only override built-in indentexpr if treesitter actually provides an indents.scm query (e.g. clojure does not)
+          if ok and vim.treesitter.query.get(lang, "indents") then
             vim.bo[args.buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
           end
         end,

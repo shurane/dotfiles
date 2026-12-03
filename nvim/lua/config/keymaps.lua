@@ -22,7 +22,13 @@ keymap("n", "<Leader>ev", function()
   -- vim.cmd("tabnew ~/.config/nvim/lua/plugins/ui.lua")
   -- see also `nvimconfig` bash script that I wrote to open all these up
 end, { noremap = true, silent = true, desc = "Edit nvim config" })
-keymap("n", "<Leader>sv", ":source $MYVIMRC<CR>", opts)
+keymap("n", "<Leader>sv", function()
+  package.loaded["config.options"] = nil
+  package.loaded["config.keymaps"] = nil
+  require("config.options")
+  require("config.keymaps")
+  vim.notify("Reloaded options.lua & keymaps.lua")
+end, { noremap = true, silent = true, desc = "Reload nvim config" })
 keymap("v", "<", "<gv", opts)
 keymap("v", ">", ">gv", opts)
 keymap('n', '<A-j>', '<cmd>cnext<return>', opts)
