@@ -32,6 +32,8 @@ __all__ = [
     "require_docker_client",
 ]
 
+DOCKER_REQUEST_TIMEOUT = 10
+
 
 def _get_ssh_tunnel_client(
     lan_host: str,
@@ -48,7 +50,7 @@ def _get_ssh_tunnel_client(
     # 1. Reuse existing healthy socket if already alive in this process
     if sock_path.exists():
         with contextlib.suppress(Exception):
-            c = docker.DockerClient(base_url=f"unix://{sock_str}", timeout=1.0)
+            c = docker.DockerClient(base_url=f"unix://{sock_str}", timeout=DOCKER_REQUEST_TIMEOUT)
             c.ping()
             return c
         with contextlib.suppress(OSError):
@@ -93,7 +95,7 @@ def _get_ssh_tunnel_client(
     while time.perf_counter() < t_end:
         if sock_path.exists():
             with contextlib.suppress(docker.errors.DockerException, OSError):
-                c = docker.DockerClient(base_url=f"unix://{sock_str}", timeout=1.0)
+                c = docker.DockerClient(base_url=f"unix://{sock_str}", timeout=DOCKER_REQUEST_TIMEOUT)
                 c.ping()
                 return c
         time.sleep(0.02)
@@ -114,14 +116,14 @@ def get_docker_client(
 
     if docker_host:
         with contextlib.suppress(docker.errors.DockerException, OSError):
-            c = docker.DockerClient(base_url=docker_host, timeout=5)
+            c = docker.DockerClient(base_url=docker_host, timeout=DOCKER_REQUEST_TIMEOUT)
             c.ping()
             return c
         return None
 
     if os.environ.get("DOCKER_HOST"):
         with contextlib.suppress(docker.errors.DockerException, OSError):
-            c = docker.from_env()
+            c = docker.from_env(timeout=DOCKER_REQUEST_TIMEOUT)
             c.ping()
             return c
 
@@ -136,7 +138,7 @@ def get_docker_client(
         sock_p = Path("/var/run/docker.sock")
         if sock_p.exists() and os.access(sock_p, os.R_OK):
             with contextlib.suppress(docker.errors.DockerException, OSError):
-                c = docker.from_env()
+                c = docker.from_env(timeout=DOCKER_REQUEST_TIMEOUT)
                 c.ping()
                 return c
         return None

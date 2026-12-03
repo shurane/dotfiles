@@ -19,7 +19,8 @@ LOG_EVENT = re.compile(
     r'(?:.*?job\.schedule="(?P<schedule>[^"]+)")?'
 )
 METRICS_EVENT = re.compile(
-    r"HOMELAB_WITHINGS_METRICS fetched_groups=(?P<fetched>\d+|unknown) "
+    r"HOMELAB_WITHINGS_METRICS (?:run_id=(?P<run_id>\S+) outcome=(?P<outcome>\S+) )?"
+    r"fetched_groups=(?P<fetched>\d+|unknown) "
     r"prepared_events=(?P<prepared>\d+|unknown) "
     r"delivered_garmin_events=(?P<garmin>\d+|unknown) "
     r"delivered_trainerroad_events=(?P<trainerroad>\d+|unknown)"
@@ -155,7 +156,7 @@ async def check_withings_sync(ctx: StatusContext) -> ServiceResult:
                 branches=[f"[bold red]✖ Scheduler process inactive ({status_val}, {health_val})[/bold red]"],
             )
 
-        logs = await ctx.get_container_logs(container, tail=200)
+        logs = await ctx.get_container_logs(container, tail="all", since=int(time.time()) - 604800)
         now = Instant.now()
         report = summarize_withings_logs(logs, now, _container_started_at(attrs))
         age_seconds = (now - report.last_sync).total("seconds") if report.last_sync else None

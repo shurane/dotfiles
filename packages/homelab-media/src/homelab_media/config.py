@@ -110,4 +110,13 @@ def load_config(env_path: Path | None = None) -> MediaConfig:
 
 def is_local_target(config: MediaConfig) -> bool:
     """Return True if the media/torrents filesystem is mounted locally."""
-    return config.torrents_dir.exists() and config.media_dir.exists()
+    try:
+        common_root = Path(os.path.commonpath((config.torrents_dir, config.media_dir)))
+        return (
+            config.torrents_dir.is_dir()
+            and config.media_dir.is_dir()
+            and os.path.ismount(common_root)
+            and config.torrents_dir.stat().st_dev == config.media_dir.stat().st_dev
+        )
+    except OSError:
+        return False

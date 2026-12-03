@@ -188,6 +188,9 @@ def test_in_progress_torrent_scans_completed_files_and_applies_syncignore(
         {f"{torrent_name}/{complete_keep}", f"{torrent_name}/{complete_ignore}"},
         3,
     )
+    mock_qb.fetch_completed_files_many.return_value = {
+        "active": ({f"{torrent_name}/{complete_keep}", f"{torrent_name}/{complete_ignore}"}, 3)
+    }
 
     report = scan_media_gaps(cfg, qb_client=mock_qb)
 
@@ -225,6 +228,7 @@ def test_in_progress_torrent_with_empty_syncignore_is_fully_ignored(
         [TorrentItem(hash="active", name=torrent_name, progress=0.5, state="downloading")],
     )
     mock_qb.fetch_completed_files.return_value = ({f"{torrent_name}/{complete}"}, 2)
+    mock_qb.fetch_completed_files_many.return_value = {"active": ({f"{torrent_name}/{complete}"}, 2)}
 
     report = scan_media_gaps(cfg, qb_client=mock_qb)
 
@@ -428,6 +432,7 @@ def test_end_to_end_realistic_library_sync_and_render(tmp_path: Path) -> None:
     mock_qb.fetch_completed_files.side_effect = lambda h: (
         ({"Show.Active.2026/Show.Active.S01E01.mkv"}, 2) if h == "1" else (set(), 0)
     )
+    mock_qb.fetch_completed_files_many.side_effect = lambda hs: {h: mock_qb.fetch_completed_files(h) for h in hs}
 
     def _tmdb_side_effect(_kind, q: str):
         if "Gamma" in q:
@@ -523,6 +528,7 @@ def test_incremental_in_progress_torrent_sync(tmp_path: Path) -> None:
         {f"Incremental.Show.2026/Incremental.Show.2026.S01E{ep:02d}.mkv" for ep in completed_eps},
         9,
     )
+    mock_qb.fetch_completed_files_many.side_effect = lambda hs: {h: mock_qb.fetch_completed_files(h) for h in hs}
 
     # Initial: 0/9 complete -> all 9 protected
     r0 = scan_media_gaps(cfg, qb_client=mock_qb, use_qbittorrent=True)

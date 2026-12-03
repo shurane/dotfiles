@@ -196,13 +196,13 @@ def _walk_torrent(item_path: Path, *, allow_partial: bool = False) -> _TorrentWa
             subdirs, pruned_here, found_root_syncignore = _scan_single_dir(current, item_path, walk)
         except OSError:
             continue
-        if walk.has_partial and not allow_partial:
-            return walk
         if found_root_syncignore:
             walk.syncignore = load_syncignore(item_path)
             if walk.syncignore is not None and walk.syncignore.ignore_all:
                 walk.files.clear()
                 return walk
+        if walk.has_partial and not allow_partial:
+            return walk
         walk.pruned_dirs.extend(pruned_here)
         stack.extend(subdirs)
     return walk
@@ -251,6 +251,11 @@ def _index_qbittorrent(
 
     qb_online, torrents = qb_future.result()
     report.qbittorrent_online = qb_online
+    active = [t for t in torrents if _is_torrent_in_progress(t)]
+    file_lists = (
+        qb_client.fetch_completed_files_many([t.hash for t in active if t.hash])
+        if qb_client is not None and active else {}
+    )
     for t in torrents:
         keys = (t.name, t.content_path.name) if t.content_path.name else (t.name,)
         for key in keys:
@@ -259,7 +264,7 @@ def _index_qbittorrent(
             report.in_progress.append(t)
             completed: set[str] = set()
             if qb_client is not None and t.hash:
-                raw = qb_client.fetch_completed_files(t.hash)
+                raw = file_lists.get(t.hash, (set(), 0))
                 if isinstance(raw, tuple) and len(raw) == 2 and isinstance(raw[0], set):
                     completed, total = raw
                     t.completed_files = len(completed)

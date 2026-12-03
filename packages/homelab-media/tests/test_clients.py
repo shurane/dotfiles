@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 
 import httpx
 from homelab_media.clients.jellyfin import JellyfinClient
 from homelab_media.clients.qbittorrent import QBittorrentClient
 from homelab_media.clients.tmdb import TmdbClient
 from homelab_media.clients.tvdb import TvdbClient
+from homelab_media.config import MediaConfig, is_local_target
 from homelab_media.models import MediaKind
 
 
@@ -148,6 +151,50 @@ def test_qbittorrent_fetch_completed_files(monkeypatch) -> None:
     )
     qb = QBittorrentClient("https://qb.local", "ehtesh", "secret")
     assert qb.fetch_completed_files("abc123") == ({"Show/E01.mkv"}, 2)
+
+
+def test_qbittorrent_batch_logs_in_once_and_bounds_concurrency(monkeypatch) -> None:
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    logins = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active, peak, logins
+        if request.url.path == "/api/v2/auth/login":
+            with lock:
+                logins += 1
+            return httpx.Response(200, text="Ok.")
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return httpx.Response(200, json=[{"name": f"{request.url.params['hash']}.mkv", "progress": 1}])
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    result = QBittorrentClient("https://qb.local", "user", "pass").fetch_completed_files_many(
+        [f"hash-{n}" for n in range(12)], max_workers=3
+    )
+    assert logins == 1
+    assert peak == 3
+    assert len(result) == 12
+
+
+def test_media_roots_must_be_mounted_directories_on_same_device(tmp_path, monkeypatch) -> None:
+    torrents = tmp_path / "torrents"
+    media = tmp_path / "media"
+    torrents.mkdir()
+    media.mkdir()
+    monkeypatch.setattr("homelab_media.config.os.path.ismount", lambda path: path == tmp_path)
+    assert is_local_target(MediaConfig(torrents_dir=torrents, media_dir=media))
+    monkeypatch.setattr("homelab_media.config.os.path.ismount", lambda _path: False)
+    assert not is_local_target(MediaConfig(torrents_dir=torrents, media_dir=media))
+    assert not is_local_target(MediaConfig(torrents_dir=torrents, media_dir=tmp_path / "missing"))
 
 
 def test_jellyfin_client_missing_key_and_success(monkeypatch) -> None:

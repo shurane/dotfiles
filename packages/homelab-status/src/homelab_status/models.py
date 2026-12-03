@@ -253,7 +253,9 @@ class StatusContext:
 
         return await anyio.to_thread.run_sync(_sync_exec)
 
-    async def get_container_logs(self, container_name: str, tail: int = 25) -> str:
+    async def get_container_logs(
+        self, container_name: str, tail: int | str = 25, *, since: int | None = None
+    ) -> str:
         """Fetch recent container logs."""
         if not self.docker_client:
             return ""
@@ -264,7 +266,10 @@ class StatusContext:
 
         def _get_logs() -> str:
             try:
-                raw = c.logs(tail=tail)
+                kwargs = {"tail": tail}
+                if since is not None:
+                    kwargs["since"] = since
+                raw = c.logs(**kwargs)
                 return raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
             except Exception:
                 return ""

@@ -9,6 +9,8 @@ from typing import Any
 
 @dataclass
 class SyncMetrics:
+    run_id: str = "unknown"
+    outcome: str = "failed"
     fetched_groups: int | None = None
     prepared_events: int | None = None
     delivered_garmin_events: int | None = None
@@ -32,6 +34,7 @@ class SyncMetrics:
         )
         return (
             "HOMELAB_WITHINGS_METRICS "
+            f"run_id={self.run_id} outcome={self.outcome} "
             f"fetched_groups={fetched} prepared_events={prepared} "
             f"delivered_garmin_events={garmin} "
             f"delivered_trainerroad_events={trainerroad}"

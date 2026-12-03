@@ -31,7 +31,7 @@ def test_get_docker_client_docker_host_override() -> None:
     with patch("docker.DockerClient", return_value=mock_client) as mock_init:
         client = get_docker_client(docker_host="tcp://127.0.0.1:2375")
         assert client is mock_client
-        mock_init.assert_called_once_with(base_url="tcp://127.0.0.1:2375", timeout=5)
+        mock_init.assert_called_once_with(base_url="tcp://127.0.0.1:2375", timeout=10)
         mock_client.ping.assert_called_once()
 
 
@@ -51,7 +51,7 @@ def test_get_docker_client_reuses_existing_healthy_socket(tmp_path: Path) -> Non
         with patch("docker.DockerClient", return_value=mock_client) as mock_init:
             client = get_docker_client(lan_host="remote.lan")
             assert client is mock_client
-            mock_init.assert_called_once_with(base_url=f"unix://{expected_sock}", timeout=1.0)
+            mock_init.assert_called_once_with(base_url=f"unix://{expected_sock}", timeout=10)
             mock_client.ping.assert_called_once()
             # Verify the socket was not deleted
             assert expected_sock.exists()

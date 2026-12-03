@@ -56,6 +56,12 @@ def _create_hardlink(
         linked_stat = target.lstat()
         linked_identity = (linked_stat.st_dev, linked_stat.st_ino)
         if linked_identity != source_identity:
+            try:
+                current = target.lstat()
+                if (current.st_dev, current.st_ino) == linked_identity:
+                    target.unlink()
+            except OSError:
+                pass
             summary.errors.append(f"File identity mismatch after hardlink for {target}")
             return False
     except FileExistsError:

@@ -57,6 +57,20 @@ def test_failure_does_not_erase_previous_success_timestamp() -> None:
     assert report.last_success == Instant.parse_iso("2026-12-03T12:00:00Z")
 
 
+def test_run_metrics_require_run_id_and_outcome_and_ignore_old_runs() -> None:
+    now = Instant.parse_iso("2026-12-03T18:00:00Z")
+    logs = (
+        "HOMELAB_WITHINGS_METRICS run_id=old outcome=success fetched_groups=7 prepared_events=6 "
+        "delivered_garmin_events=6 delivered_trainerroad_events=1\n"
+        "HOMELAB_WITHINGS_METRICS run_id=current outcome=failed fetched_groups=0 prepared_events=0 "
+        "delivered_garmin_events=0 delivered_trainerroad_events=0"
+    )
+    report = summarize_withings_logs(logs, now, None)
+    assert report.fetched_groups_last_run == 0
+    assert report.prepared_events_last_run == 0
+    assert report.delivered_garmin_last_run == 0
+
+
 def test_service_includes_counts_and_reason() -> None:
     ctx = SimpleNamespace(
         get_container=AsyncMock(

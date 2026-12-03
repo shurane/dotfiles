@@ -33,8 +33,12 @@ def run_sync_internal() -> None:
     ).instrument_sync_module
 
     metrics = instrument_sync_module(sync_module)
-    sync_module.main()
-    logger.info(metrics.log_line())
+    metrics.run_id = secrets.token_hex(8)
+    try:
+        sync_module.main()
+        metrics.outcome = "success"
+    finally:
+        logger.info(metrics.log_line())
 
 
 def run_cron() -> None:

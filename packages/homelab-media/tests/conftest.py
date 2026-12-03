@@ -64,6 +64,9 @@ class FakeQBittorrentClient(QBittorrentClient):
     def fetch_completed_files(self, torrent_hash: str) -> tuple[set[str], int]:
         return self.completed_files.get(torrent_hash, (set(), 0))
 
+    def fetch_completed_files_many(self, torrent_hashes: list[str], *, max_workers: int = 4) -> dict[str, tuple[set[str], int]]:
+        return {h: self.fetch_completed_files(h) for h in torrent_hashes}
+
 
 class FakeTmdbClient(TmdbClient):
     """Typed in-memory fake for TmdbClient checked statically by `ty`."""

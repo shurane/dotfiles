@@ -260,7 +260,9 @@ async def _gather_vpn_raw_data(ctx: StatusContext) -> VpnRawData:
             trace_complete.set()
 
         async def exec_dns_whoami() -> None:
-            _, raw.dns_whoami_raw = await ctx.exec_container(ContainerName.GLUETUN, "nslookup whoami.akamai.net")
+            _, raw.dns_whoami_raw = await ctx.exec_container(
+                ContainerName.GLUETUN, "timeout 3 nslookup whoami.akamai.net"
+            )
 
         async def exec_qbt() -> None:
             batch_qbt = (

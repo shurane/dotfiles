@@ -30,6 +30,7 @@ def test_cli_plan_json_and_sync_resolve_preserves_season_rel_path(tmp_path: Path
         f.truncate(10 * 1024 * 1024)
 
     monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    monkeypatch.setattr("homelab_media.config.os.path.ismount", lambda _path: True)
 
     res_plan = runner.invoke(cli.app, ["plan", "--json", "--offline"])
     assert res_plan.exit_code == 0
@@ -52,6 +53,7 @@ def test_cli_ignore_creates_syncignore(tmp_path: Path, monkeypatch) -> None:
     torrent_dir = cfg.torrents_tv_dir / "Unwanted.Show.2025"
     torrent_dir.mkdir()
     monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    monkeypatch.setattr("homelab_media.config.os.path.ismount", lambda _path: True)
 
     res = runner.invoke(cli.app, ["ignore", "Unwanted.Show.2025", "--kind", "tv", "--pattern", "*.sample.*"])
     assert res.exit_code == 0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -66,8 +67,15 @@ class QBittorrentClient:
 
     def fetch_completed_files(self, torrent_hash: str) -> tuple[set[str], int]:
         """Return (completed_relative_paths, total_file_count) for a torrent."""
-        if not torrent_hash:
-            return set(), 0
+        return self.fetch_completed_files_many([torrent_hash]).get(torrent_hash, (set(), 0))
+
+    def fetch_completed_files_many(
+        self, torrent_hashes: list[str], *, max_workers: int = 4
+    ) -> dict[str, tuple[set[str], int]]:
+        """Fetch per-torrent file lists with one login and bounded concurrent requests."""
+        hashes = list(dict.fromkeys(h for h in torrent_hashes if h))
+        if not hashes:
+            return {}
         try:
             with httpx.Client(base_url=self.base_url, timeout=self.timeout, verify=get_ssl_context()) as client:
                 if self.username and self.password:
@@ -76,16 +84,22 @@ class QBittorrentClient:
                         data={"username": self.username, "password": self.password},
                     )
                     if not login_resp.is_success or login_resp.text.strip() == "Fails.":
-                        return set(), 0
-                resp = client.get("/api/v2/torrents/files", params={"hash": torrent_hash})
-                resp.raise_for_status()
-                raw_files: list[dict[str, Any]] = resp.json()
-        except (httpx.HTTPError, ValueError):
-            return set(), 0
+                        return {h: (set(), 0) for h in hashes}
 
-        completed = {
-            str(f.get("name", ""))
-            for f in raw_files
-            if float(f.get("progress", 0.0)) >= 1.0 and f.get("name")
-        }
-        return completed, len(raw_files)
+                def fetch(torrent_hash: str) -> tuple[str, tuple[set[str], int]]:
+                    try:
+                        resp = client.get("/api/v2/torrents/files", params={"hash": torrent_hash})
+                        resp.raise_for_status()
+                        raw_files: list[dict[str, Any]] = resp.json()
+                        completed = {
+                            str(f.get("name", "")) for f in raw_files
+                            if float(f.get("progress", 0.0)) >= 1.0 and f.get("name")
+                        }
+                        return torrent_hash, (completed, len(raw_files))
+                    except (httpx.HTTPError, ValueError, TypeError):
+                        return torrent_hash, (set(), 0)
+
+                with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(hashes)))) as pool:
+                    return dict(pool.map(fetch, hashes))
+        except (httpx.HTTPError, ValueError):
+            return {h: (set(), 0) for h in hashes}

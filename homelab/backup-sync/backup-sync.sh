@@ -156,8 +156,8 @@ chown --reference="$REPORT_HOME" "$REPORT_DIR" "$REPORT_DIR/$skipped_report_name
 
 log "Writing reports to SD fallback: $REPORT_DIR/$skipped_report_name and $REPORT_DIR/$synced_report_name"
 mkdir -p /mnt/clone
-clone_mounted=1
 mount /dev/mmcblk0p2 /mnt/clone
+clone_mounted=1
 mkdir -p "/mnt/clone$REPORT_DIR"
 install -m 0644 "$skipped_report" "/mnt/clone$REPORT_DIR/$skipped_report_name"
 install -m 0644 "$synced_report" "/mnt/clone$REPORT_DIR/$synced_report_name"
