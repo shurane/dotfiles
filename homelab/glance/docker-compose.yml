@@ -3,7 +3,7 @@ services:
     image: glanceapp/glance:latest
     restart: unless-stopped
     environment:
-      TZ: America/Los_Angeles
+      TZ: America/Chicago
       HOSTNAME_BASE: ${HOSTNAME_BASE:?err}
     networks:
       - proxy-tier
