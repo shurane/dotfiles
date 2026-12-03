@@ -1,0 +1,16 @@
+services:
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    restart: unless-stopped
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: America/Los_Angeles
+    volumes:
+      - ./config:/config
+      - /mnt/mango:/mnt/mango
+    networks:
+      - proxy-tier
+    labels:
+      caddy: sonarr.${HOSTNAME_BASE:?err}
+      caddy.reverse_proxy: "{{upstreams 8989}}"

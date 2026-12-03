@@ -4,6 +4,8 @@ include:
   - path: bookorbit/docker-compose.yml
   - path: arcane/docker-compose.yml
   - path: qbittorrent/docker-compose.yml
+  - path: sonarr/docker-compose.yml
+  - path: prowlarr/docker-compose.yml
   - path: qui/docker-compose.yml
   - path: jellyfin/docker-compose.yml
   - path: retroarch/docker-compose.yml

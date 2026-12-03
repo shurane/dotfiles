@@ -1,0 +1,15 @@
+services:
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    restart: unless-stopped
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: America/Los_Angeles
+    volumes:
+      - ./config:/config
+    networks:
+      - proxy-tier
+    labels:
+      caddy: prowlarr.${HOSTNAME_BASE:?err}
+      caddy.reverse_proxy: "{{upstreams 9696}}"
