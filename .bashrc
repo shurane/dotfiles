@@ -89,4 +89,17 @@ batdiff() { git diff --name-only --diff-filter=d | xargs bat --diff; }
 # Attach or start WeeChat inside tmux via systemd
 alias tweechat="systemctl --user start weechat.service && tmux attach -t weechat"
 
+# Bitwarden CLI session helpers
+bw-unlock() {
+    local session
+    if session="$(bw unlock --raw)"; then
+        export BW_SESSION="$session"
+        echo "Vault unlocked and BW_SESSION exported."
+    fi
+}
 
+bw-lock() {
+    bw lock
+    unset BW_SESSION
+    echo "Vault locked and BW_SESSION unset."
+}
