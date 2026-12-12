@@ -111,7 +111,15 @@ return {
   },
   { "lambdalisue/suda.vim", lazy = false, init = function() vim.g.suda_smart_edit = 1 end, },
   { "kylechui/nvim-surround", event = "VeryLazy", config = function() require("nvim-surround").setup() end, },
-  { "windwp/nvim-autopairs", event = "InsertEnter", config = function() require("nvim-autopairs").setup() end, },
+  {
+    "windwp/nvim-autopairs",
+    event = "InsertEnter",
+    config = function()
+      require("nvim-autopairs").setup({
+        disable_filetype = { "TelescopePrompt", "spectre_panel", "snacks_picker_input", "clojure" },
+      })
+    end,
+  },
   { "tpope/vim-repeat", event = "VeryLazy", },
   { "tpope/vim-eunuch", cmd = { "Remove", "Delete", "Move", "Rename", "Chmod", "Mkdir" }, },
   { "LunarVim/bigfile.nvim", event = { "BufReadPre", "BufNewFile" }, },

@@ -107,13 +107,28 @@ return {
         pattern = "clojure",
         callback = function(args)
           vim.bo[args.buf].commentstring = ";; %s"
+          if vim.api.nvim_buf_get_name(args.buf):match("conjure%-log%-") then
+            vim.schedule(function()
+              if vim.api.nvim_buf_is_valid(args.buf) then
+                vim.b[args.buf].parinfer_enabled = false
+              end
+            end)
+          end
           vim.keymap.set("n", "<localleader>enb", function()
             require("conjure.log")["reset-soft"]()
             require("conjure.eval")["buf"]()
           end, { buffer = args.buf, desc = "Clear Conjure log and evaluate buffer" })
+          vim.keymap.set("n", "<leader>tp", function()
+            vim.cmd("ParinferToggle")
+            vim.notify("Parinfer: " .. (vim.b.parinfer_enabled and "ON" or "OFF"))
+          end, { buffer = args.buf, desc = "Toggle Parinfer" })
         end,
       })
     end,
+  },
+  {
+    "gpanders/nvim-parinfer",
+    ft = { "clojure" },
   },
   {
     "julienvincent/nvim-paredit",
