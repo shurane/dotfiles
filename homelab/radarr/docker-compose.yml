@@ -1,0 +1,19 @@
+services:
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    restart: unless-stopped
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+    volumes:
+      - ./config:/config
+      - /mnt/mango:/mnt/mango
+    networks:
+      - proxy-tier
+    labels:
+      caddy: radarr.${HOSTNAME_BASE:?err}
+      caddy.reverse_proxy: "{{upstreams 7878}}"
+
+networks:
+  proxy-tier:
+    external: true

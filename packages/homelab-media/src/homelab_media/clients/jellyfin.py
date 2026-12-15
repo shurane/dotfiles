@@ -213,6 +213,37 @@ class JellyfinClient:
             return False
 
     @staticmethod
+    def _download_missing_episode_thumbnails(client: httpx.Client, episodes: list[dict[str, Any]]) -> list[str]:
+        """Download a primary remote image for episodes that do not have one."""
+        updated: set[str] = set()
+        for episode in episodes:
+            if episode.get("Type") != "Episode" or (episode.get("ImageTags") or {}).get("Primary"):
+                continue
+            item_id = episode.get("Id")
+            if not item_id:
+                continue
+            try:
+                response = client.get(
+                    f"/Items/{item_id}/RemoteImages",
+                    params={"Type": "Primary", "Limit": 1},
+                )
+                if not response.is_success:
+                    continue
+                images = response.json().get("Images") or []
+                image_url = images[0].get("Url") if images else None
+                if not image_url:
+                    continue
+                download = client.post(
+                    f"/Items/{item_id}/RemoteImages/Download",
+                    params={"Type": "Primary", "ImageUrl": image_url},
+                )
+                if download.is_success:
+                    updated.add(str(episode.get("SeriesName") or episode.get("Name") or item_id))
+            except (httpx.HTTPError, ValueError):
+                continue
+        return sorted(updated)
+
+    @staticmethod
     def _refresh_incomplete_series(client: httpx.Client, episodes: list[dict[str, Any]]) -> list[str]:
         """Trigger FullRefresh on series with unnumbered episodes or duplicate/missing episode thumbs."""
         needs_refresh: dict[str, str] = {}
@@ -406,7 +437,16 @@ class JellyfinClient:
             except (httpx.HTTPError, ValueError):
                 media_items = []
 
-            updated.extend(self._refresh_incomplete_series(client, media_items))
+            updated.extend(self._download_missing_episode_thumbnails(client, media_items))
+            try:
+                media_items = self.fetch_inventory_items(client=client)
+            except (httpx.HTTPError, ValueError):
+                media_items = []
+            refreshed = self._refresh_incomplete_series(client, media_items)
+            updated.extend(refreshed)
+            if refreshed:
+                refreshed_items = self.fetch_inventory_items(client=client)
+                updated.extend(self._download_missing_episode_thumbnails(client, refreshed_items))
             if (tmdb_client is not None and tmdb_client.is_configured) or (
                 tvdb_client is not None and tvdb_client.is_configured
             ):
@@ -415,4 +455,4 @@ class JellyfinClient:
                 )
             probed = self._probe_missing_media_info(client, media_items)
 
-        return updated, probed
+        return list(dict.fromkeys(updated)), probed
