@@ -17,3 +17,4 @@
 *.orig
 /withings-sync/.env
 /withings-sync/config/
+/radarr/config/
