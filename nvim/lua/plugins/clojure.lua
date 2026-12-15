@@ -5,6 +5,7 @@ return {
     lazy = true,
     init = function()
       vim.g["conjure#mapping#doc_word"] = "K"
+      vim.g["conjure#log#treesitter"] = false
       vim.g["conjure#log#hud#open_when"] = "log-win-not-visible"
       vim.g["conjure#log#jump_to_latest#enabled"] = true
       vim.g["conjure#log#jump_to_latest#cursor_scroll_position"] = "last"
