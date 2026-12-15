@@ -18,6 +18,7 @@ AUTH_SERVICES = (
     Service.ARCANE,
     Service.JELLYFIN,
     Service.BOOKORBIT,
+    Service.RADARR,
     Service.SONARR,
     Service.PROWLARR,
 )

@@ -22,14 +22,14 @@ docker compose up -d --remove-orphans
 
 ### 3. Auth Bootstrap
 
-Manages and bootstraps authenticated credentials across services (qBittorrent, Qui, Arcane, Jellyfin, BookOrbit, Sonarr, Prowlarr).
+Manages and bootstraps authenticated credentials across services (qBittorrent, Qui, Arcane, Jellyfin, BookOrbit, Radarr, Sonarr, Prowlarr).
 Defaults to dry-run verification; pass `--apply` to commit credentials:
 
 ```bash
 # Direct CLI (installed via uv tool) or via packages/ workspace:
 auth                                          # Dry-run verification across all services
 auth --apply                                  # Commit credentials
-auth --apply --services jellyfin,sonarr,prowlarr
+auth --apply --services jellyfin,radarr,sonarr,prowlarr
 
 # Or run via packages/ workspace:
 uv run --project ../packages auth             # From homelab/

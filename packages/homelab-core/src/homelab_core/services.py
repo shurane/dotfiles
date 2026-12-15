@@ -43,6 +43,7 @@ class Service(StrEnum):
     GLUETUN = "gluetun"
     RETROARCH = "retroarch"
     SAMBA = "samba"
+    RADARR = "radarr"
     SONARR = "sonarr"
     PROWLARR = "prowlarr"
     WITHINGS_SYNC = "withings-sync"
@@ -60,6 +61,7 @@ class ContainerName(StrEnum):
     QUI = "homelab-qui-1"
     RETROARCH = "homelab-rclone-retroarch-1"
     SAMBA = "homelab-samba-1"
+    RADARR = "homelab-radarr-1"
     SONARR = "homelab-sonarr-1"
     PROWLARR = "homelab-prowlarr-1"
     WITHINGS_SYNC = "homelab-withings-sync-1"
@@ -170,6 +172,14 @@ SERVICE_CATALOG: dict[Service, ServiceMetadata] = {
         default_port=8989,
         subdomain="sonarr",
         container_name=ContainerName.SONARR,
+        health_path="/ping",
+    ),
+    Service.RADARR: ServiceMetadata(
+        service=Service.RADARR,
+        display_name="Radarr",
+        default_port=7878,
+        subdomain="radarr",
+        container_name=ContainerName.RADARR,
         health_path="/ping",
     ),
     Service.PROWLARR: ServiceMetadata(

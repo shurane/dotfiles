@@ -33,6 +33,7 @@ class ArrTarget:
 
 SONARR_TARGET = ArrTarget(Service.SONARR, "Sonarr", "v3", "SonarrAuth")
 PROWLARR_TARGET = ArrTarget(Service.PROWLARR, "Prowlarr", "v1", "ProwlarrAuth")
+RADARR_TARGET = ArrTarget(Service.RADARR, "Radarr", "v3", "RadarrAuth")
 
 
 _CHECK_TIMEOUT = httpx.Timeout(5.0, connect=0.5)
@@ -53,8 +54,12 @@ def get_prowlarr_url() -> str:
     return _service_base_url(Service.PROWLARR)
 
 
+def get_radarr_url() -> str:
+    return _service_base_url(Service.RADARR)
+
+
 def read_arr_api_key(config_xml_path: Path) -> str | None:
-    """Read <ApiKey> from a Servarr (Sonarr/Prowlarr) config.xml file."""
+    """Read <ApiKey> from a Servarr config.xml file."""
     if not config_xml_path.exists():
         return None
     try:
@@ -176,3 +181,13 @@ def apply_and_verify_prowlarr(auth: HomelabAuth) -> None:
     url = get_prowlarr_url()
     apply_arr(PROWLARR_TARGET, auth, base_url=url)
     verify_arr(PROWLARR_TARGET, auth, base_url=url)
+
+
+def check_radarr(auth: HomelabAuth) -> bool:
+    return check_arr(RADARR_TARGET, auth)
+
+
+def apply_and_verify_radarr(auth: HomelabAuth) -> None:
+    url = get_radarr_url()
+    apply_arr(RADARR_TARGET, auth, base_url=url)
+    verify_arr(RADARR_TARGET, auth, base_url=url)

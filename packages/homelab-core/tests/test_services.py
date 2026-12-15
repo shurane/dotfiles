@@ -37,6 +37,13 @@ def test_service_catalog() -> None:
     assert meta_sonarr.default_port == 8989
     assert meta_sonarr.health_path == "/ping"
 
+    meta_radarr = get_service_meta(Service.RADARR)
+    assert meta_radarr is not None
+    assert meta_radarr.default_port == 7878
+    assert meta_radarr.subdomain == "radarr"
+    assert meta_radarr.container_name == ContainerName.RADARR
+    assert meta_radarr.health_path == "/ping"
+
     meta_prowlarr = get_service_meta(Service.PROWLARR)
     assert meta_prowlarr is not None
     assert meta_prowlarr.default_port == 9696
