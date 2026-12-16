@@ -37,9 +37,9 @@ uv run --project ../packages auth             # From homelab/
 
 `HOSTNAME_BASE` is the canonical local domain (e.g. `example.com`).
 
-### 3b. Sonarr + Prowlarr Inter-Service Bootstrap
+### 3b. Arr Inter-Service Bootstrap
 
-Wires Sonarr and Prowlarr together (root folder, hardlinks, `Season {season:00}` naming, RSS interval, qBittorrent download client, Jellyfin Connect, Prowlarr → Sonarr sync, and baseline `Nyaa.si` indexer) after checking upstream preconditions:
+Wires Sonarr and Prowlarr together (root folder, hardlinks, `Season {season:00}` naming, RSS interval, qBittorrent download client, Jellyfin Connect, Prowlarr → Sonarr sync, and baseline `Nyaa.si` indexer). When Radarr is running, it also configures Radarr → Jellyfin library updates. Both Arr apps notify Jellyfin on imports/upgrades/renames; Jellyfin fetches its own TMDb metadata during its scan.
 
 ```bash
 ./sonarr/bootstrap.py                         # Dry-run preview + precondition check

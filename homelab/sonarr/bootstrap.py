@@ -6,17 +6,18 @@
 #     "rich>=13.0.0",
 # ]
 # ///
-"""Sonarr & Prowlarr Inter-Service Bootstrap Manager.
+"""Sonarr, Prowlarr, and optional Radarr Inter-Service Bootstrap Manager.
 
-Idempotently configures both Sonarr and Prowlarr via their REST APIs after
+Idempotently configures Sonarr, Prowlarr, and Radarr (when present) via their REST APIs after
 validating upstream preconditions concurrently (Sonarr, Prowlarr, qBittorrent auth, Jellyfin API key):
 1. Sonarr Media Management & Naming (hardlinks enabled, Episode renaming + `Season {season:00}`)
 2. Sonarr Root Folder (`{MEDIA_DIR}/tv`, defaulting to `/mnt/mango/media/tv`)
 3. Sonarr Indexer Config (`rssSyncInterval = 60` minutes)
 4. Sonarr -> qBittorrent Download Client (`http://qbittorrent:8080`, category `tv`)
 5. Sonarr -> Jellyfin Connect Notification (`http://jellyfin:8096`, `updateLibrary = True`)
-6. Prowlarr -> Sonarr App Sync (`fullSync`, TV + Anime categories)
-7. Prowlarr Baseline Indexer (`Nyaa.si` via schema template + immediate `ApplicationIndexerSync`)
+6. Radarr -> Jellyfin Connect Notification when Radarr is running
+7. Prowlarr -> Sonarr App Sync (`fullSync`, TV + Anime categories)
+8. Prowlarr Baseline Indexer (`Nyaa.si` via schema template + immediate `ApplicationIndexerSync`)
 """
 
 from __future__ import annotations
@@ -48,12 +49,15 @@ class ArrBootstrapConfig(NamedTuple):
     media_dir: str
     tv_root_folder: str
     sonarr_url: str
+    radarr_url: str
     prowlarr_url: str
     qbittorrent_url: str
     jellyfin_url: str
     sonarr_config_xml: Path
+    radarr_config_xml: Path
     prowlarr_config_xml: Path
     sonarr_api_key: str | None
+    radarr_api_key: str | None
     prowlarr_api_key: str | None
     homelab_username: str
     homelab_password: str
@@ -147,7 +151,7 @@ def parse_env_file(env_path: Path) -> dict[str, str]:
 
 
 def read_xml_api_key(config_xml: Path) -> str | None:
-    """Extract <ApiKey> from Sonarr or Prowlarr config.xml."""
+    """Extract <ApiKey> from an Arr service config.xml."""
     if not config_xml.exists():
         return None
     try:
@@ -174,7 +178,7 @@ def load_bootstrap_config(
     homelab_dir: Path | None = None,
     env_file: Path | None = None,
 ) -> ArrBootstrapConfig:
-    """Load paths, URLs, credentials, and XML API keys for Sonarr & Prowlarr."""
+    """Load paths, URLs, credentials, and XML API keys for the Arr services."""
     resolved_homelab = homelab_dir or Path(__file__).resolve().parent.parent
     resolved_env = env_file or (resolved_homelab / ".env")
     env = parse_env_file(resolved_env)
@@ -184,6 +188,7 @@ def load_bootstrap_config(
 
     media_dir = _get("MEDIA_DIR", DEFAULT_MEDIA_DIR).rstrip("/")
     sonarr_xml = resolved_homelab / "sonarr" / "config" / "config.xml"
+    radarr_xml = resolved_homelab / "radarr" / "config" / "config.xml"
     prowlarr_xml = resolved_homelab / "prowlarr" / "config" / "config.xml"
 
     return ArrBootstrapConfig(
@@ -192,12 +197,15 @@ def load_bootstrap_config(
         media_dir=media_dir,
         tv_root_folder=f"{media_dir}/tv",
         sonarr_url=resolve_url("sonarr", 8989, env),
+        radarr_url=resolve_url("radarr", 7878, env),
         prowlarr_url=resolve_url("prowlarr", 9696, env),
         qbittorrent_url=resolve_url("qbittorrent", 8080, env),
         jellyfin_url=resolve_url("jellyfin", 8096, env),
         sonarr_config_xml=sonarr_xml,
+        radarr_config_xml=radarr_xml,
         prowlarr_config_xml=prowlarr_xml,
         sonarr_api_key=_get("SONARR_API_KEY") or read_xml_api_key(sonarr_xml),
+        radarr_api_key=_get("RADARR_API_KEY") or read_xml_api_key(radarr_xml),
         prowlarr_api_key=_get("PROWLARR_API_KEY") or read_xml_api_key(prowlarr_xml),
         homelab_username=_get("HOMELAB_USERNAME"),
         homelab_password=_get("HOMELAB_PASSWORD"),
@@ -314,12 +322,22 @@ def check_preconditions(
             api_key=cfg.prowlarr_api_key,
             config_xml=cfg.prowlarr_config_xml,
         )
-        probes = (
+        probes = [
             lambda: _probe_servarr(active_client, sonarr_probe),
             lambda: _probe_servarr(active_client, prowlarr_probe),
             lambda: _probe_qbittorrent(active_client, cfg),
             lambda: _probe_jellyfin(active_client, cfg),
-        )
+        ]
+        if cfg.radarr_api_key:
+            radarr_probe = _ServarrProbeSpec(
+                label="Radarr API",
+                service_slug="radarr",
+                base_url=cfg.radarr_url,
+                api_ver="v3",
+                api_key=cfg.radarr_api_key,
+                config_xml=cfg.radarr_config_xml,
+            )
+            probes.append(lambda: _probe_servarr(active_client, radarr_probe))
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(probes)) as pool:
             futures = [pool.submit(probe) for probe in probes]
             return [fut.result() for fut in futures]
@@ -434,7 +452,7 @@ def _reconcile_provider(
         top_ok
         and fields_ok
         and health_ok
-        and (dry_run or client.post(f"{spec.endpoint}/test", json=existing).status_code == 200)
+        and (dry_run or client.post(f"{spec.endpoint}/test", json=existing).status_code in {200, 204})
     ):
         return StepResult(spec.step_name, False, spec.ok_summary)
 
@@ -555,6 +573,50 @@ def reconcile_sonarr_jellyfin(
             "onSeriesDelete": True,
             "onEpisodeFileDelete": True,
             "onEpisodeFileDeleteForUpgrade": True,
+            "onHealthIssue": False,
+            "onHealthRestored": False,
+            "onApplicationUpdate": False,
+            "onManualInteractionRequired": False,
+        },
+        desired_fields={
+            "host": "jellyfin",
+            "port": 8096,
+            "useSsl": False,
+            "apiKey": jellyfin_api_key,
+            "notify": False,
+            "updateLibrary": True,
+        },
+        masked_field_name="apiKey",
+        create_summary="Create Jellyfin Connect notification (http://jellyfin:8096)",
+        ok_summary="Jellyfin Connect already configured and verified",
+        update_summary="Update Jellyfin Connect notification settings/token",
+    )
+    return _reconcile_provider(client, spec, unhealthy_sources=unhealthy_sources or set(), dry_run=dry_run)
+
+
+def reconcile_radarr_jellyfin(
+    client: _ApiClient,
+    jellyfin_api_key: str,
+    *,
+    unhealthy_sources: set[str] | None = None,
+    dry_run: bool,
+) -> StepResult:
+    spec = _ProviderSpec(
+        step_name="Radarr -> Jellyfin",
+        endpoint="/api/v3/notification",
+        health_sources=frozenset({"NotificationStatusCheck"}),
+        implementation="MediaBrowser",
+        config_contract="MediaBrowserSettings",
+        resource_name="Jellyfin",
+        top_level={
+            "onGrab": False,
+            "onDownload": True,
+            "onUpgrade": True,
+            "onRename": True,
+            "onMovieAdded": False,
+            "onMovieDelete": True,
+            "onMovieFileDelete": True,
+            "onMovieFileDeleteForUpgrade": True,
             "onHealthIssue": False,
             "onHealthRestored": False,
             "onApplicationUpdate": False,
@@ -711,6 +773,37 @@ def _run_prowlarr_track(
         ]
 
 
+def _run_radarr_track(
+    cfg: ArrBootstrapConfig,
+    *,
+    dry_run: bool,
+    transport: httpx.BaseTransport | None,
+    client: httpx.Client | None = None,
+) -> list[StepResult]:
+    assert cfg.radarr_api_key is not None
+    with contextlib.ExitStack() as stack:
+        if client is None:
+            api_client: _ApiClient = stack.enter_context(
+                httpx.Client(
+                    base_url=cfg.radarr_url,
+                    headers={"X-Api-Key": cfg.radarr_api_key},
+                    timeout=_RECONCILE_TIMEOUT,
+                    transport=transport,
+                )
+            )
+        else:
+            api_client = _ServarrClient(client, cfg.radarr_url, cfg.radarr_api_key)
+        unhealthy = _unhealthy_sources(api_client, "v3")
+        return [
+            reconcile_radarr_jellyfin(
+                api_client,
+                cfg.jellyfin_api_key,
+                unhealthy_sources=unhealthy,
+                dry_run=dry_run,
+            )
+        ]
+
+
 def run_reconciliation(
     cfg: ArrBootstrapConfig,
     *,
@@ -718,14 +811,17 @@ def run_reconciliation(
     transport: httpx.BaseTransport | None = None,
     client: httpx.Client | None = None,
 ) -> list[StepResult]:
-    """Run Sonarr and Prowlarr bootstrap tracks concurrently and return ordered results."""
+    """Run Sonarr, Prowlarr, and Radarr (when available) bootstrap tracks concurrently."""
     if not cfg.sonarr_api_key or not cfg.prowlarr_api_key:
         raise RuntimeError("Sonarr and Prowlarr API keys are required before reconciliation")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         s_fut = pool.submit(_run_sonarr_track, cfg, dry_run=dry_run, transport=transport, client=client)
         p_fut = pool.submit(_run_prowlarr_track, cfg, dry_run=dry_run, transport=transport, client=client)
-        return [*s_fut.result(), *p_fut.result()]
+        futures = [s_fut, p_fut]
+        if cfg.radarr_api_key:
+            futures.append(pool.submit(_run_radarr_track, cfg, dry_run=dry_run, transport=transport, client=client))
+        return [result for future in futures for result in future.result()]
 
 
 # ==============================================================================
@@ -734,7 +830,7 @@ def run_reconciliation(
 
 
 def _render_info_table(cfg: ArrBootstrapConfig, preconditions: list[PreconditionResult]) -> int:
-    table = Table(title="Sonarr & Prowlarr Bootstrap Diagnostics")
+    table = Table(title="Arr Services Bootstrap Diagnostics")
     table.add_column("Property", style="cyan", no_wrap=True)
     table.add_column("Value", style="green")
     rows = (
@@ -744,6 +840,8 @@ def _render_info_table(cfg: ArrBootstrapConfig, preconditions: list[Precondition
         ("TV Root Folder", cfg.tv_root_folder),
         ("Sonarr URL", cfg.sonarr_url),
         ("Sonarr API Key", mask_secret(cfg.sonarr_api_key)),
+        ("Radarr URL", cfg.radarr_url),
+        ("Radarr API Key", mask_secret(cfg.radarr_api_key)),
         ("Prowlarr URL", cfg.prowlarr_url),
         ("Prowlarr API Key", mask_secret(cfg.prowlarr_api_key)),
         ("qBittorrent URL", cfg.qbittorrent_url),
@@ -768,7 +866,7 @@ def _render_execution(
 ) -> int:
     mode_label = "[bold yellow](DRY RUN)[/]" if dry_run else "[bold green](APPLY)[/]"
     prefix = "[bold cyan]\\[sonarr/bootstrap][/]"
-    console.print(f"{prefix} {mode_label} Bootstrapping Sonarr + Prowlarr")
+    console.print(f"{prefix} {mode_label} Bootstrapping Sonarr + Prowlarr + Radarr (when available)")
     console.print(f"{prefix} TV Root Folder: [magenta]{cfg.tv_root_folder}[/]\n")
 
     console.print("[bold]Preconditions:[/]")
@@ -793,23 +891,23 @@ def _render_execution(
             console.print(f"  [bold green]✓[/] [cyan]{step.name}:[/] {step.summary}")
 
     if changes == 0:
-        console.print("\n[bold green]Sonarr and Prowlarr are fully configured and verified. No changes needed.[/]")
+        console.print("\n[bold green]Selected Arr services are fully configured and verified. No changes needed.[/]")
     elif dry_run:
         console.print(
             "\n[bold yellow]Dry-run complete. Re-run with [bold green]--apply[/bold green] to commit changes.[/]"
         )
     else:
-        console.print(f"\n[bold green]Applied {changes} bootstrap change(s) across Sonarr and Prowlarr.[/]")
+        console.print(f"\n[bold green]Applied {changes} bootstrap change(s) across the Arr services.[/]")
     return 0
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Sonarr & Prowlarr Inter-Service Bootstrap Manager")
+    parser = argparse.ArgumentParser(description="Sonarr, Prowlarr, and optional Radarr Inter-Service Bootstrap Manager")
     parser.add_argument(
         "-a",
         "--apply",
         action="store_true",
-        help="Apply changes to Sonarr and Prowlarr via REST API (default: dry-run preview)",
+        help="Apply changes to Sonarr, Prowlarr, and Radarr when available (default: dry-run preview)",
     )
     parser.add_argument(
         "--dry-run",
