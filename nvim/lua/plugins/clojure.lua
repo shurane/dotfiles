@@ -135,7 +135,14 @@ return {
     "julienvincent/nvim-paredit",
     ft = { "clojure" },
     config = function()
-      require("nvim-paredit").setup()
+      local keys = vim.deepcopy(require("nvim-paredit.defaults").default_keys)
+      for _, mapping in pairs(keys) do
+        local modes = mapping.mode or { "n", "x" }
+        mapping.mode = vim.tbl_filter(function(mode)
+          return mode ~= "x" and mode ~= "v"
+        end, modes)
+      end
+      require("nvim-paredit").setup({ keys = keys })
     end,
   },
   {
