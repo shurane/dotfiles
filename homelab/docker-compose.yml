@@ -7,6 +7,7 @@ include:
   - path: sonarr/docker-compose.yml
   - path: radarr/docker-compose.yml
   - path: prowlarr/docker-compose.yml
+  - path: byparr/docker-compose.yml
   - path: qui/docker-compose.yml
   - path: jellyfin/docker-compose.yml
   - path: retroarch/docker-compose.yml
