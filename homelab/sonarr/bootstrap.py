@@ -35,6 +35,7 @@ from urllib.parse import urlencode
 
 import httpx
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 console = Console()
@@ -1023,9 +1024,9 @@ def _render_execution(
         if step.changed:
             icon = "[bold yellow]~[/]" if dry_run else "[bold green]✓[/]"
             verb = "Would apply" if dry_run else "Applied"
-            console.print(f"  {icon} [cyan]{step.name}:[/] {verb} — {step.summary}")
+            console.print(f"  {icon} [cyan]{step.name}:[/] {verb} — {escape(step.summary)}")
         else:
-            console.print(f"  [bold green]✓[/] [cyan]{step.name}:[/] {step.summary}")
+            console.print(f"  [bold green]✓[/] [cyan]{step.name}:[/] {escape(step.summary)}")
 
     if changes == 0:
         console.print("\n[bold green]Selected Arr services are fully configured and verified. No changes needed.[/]")

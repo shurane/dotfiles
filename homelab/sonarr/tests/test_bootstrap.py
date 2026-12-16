@@ -187,6 +187,7 @@ class TestBootstrapArr(unittest.TestCase):
         transport = httpx.MockTransport(server.handle)
         dry = run_reconciliation(cfg, dry_run=True, transport=transport)
         assert any(s.name == "Radarr Movie Naming" and s.changed for s in dry)
+        assert "tmdbid-123" in next(s.summary for s in dry if s.name == "Radarr Movie Naming")
         assert any(s.name == "Radarr RSS Sync" and s.changed for s in dry)
         assert any(s.name == "Prowlarr -> Radarr Indexer Sync" and s.changed for s in dry)
         assert server.writes == 0 and server.test_calls == 0 and server.commands == []
