@@ -39,7 +39,9 @@ uv run --project ../packages auth             # From homelab/
 
 ### 3b. Arr Inter-Service Bootstrap
 
-Wires Sonarr and Prowlarr together (root folder, hardlinks, `Season {season:00}` naming, RSS interval, qBittorrent download client, Jellyfin Connect, Prowlarr → Sonarr sync, and baseline `Nyaa.si` indexer). When Radarr is running, it also configures Radarr → Jellyfin library updates. Both Arr apps notify Jellyfin on imports/upgrades/renames; Jellyfin fetches its own TMDb metadata during its scan.
+Requires Sonarr, Radarr, and Prowlarr to be running. It configures both library roots, hardlinks, naming and RSS settings, qBittorrent download clients, Jellyfin library updates, Prowlarr app sync, and the baseline `Nyaa.si` indexer. Radarr requires `${MEDIA_DIR}/movies` (default `/mnt/mango/media/movies`) to exist and be writable before the bootstrap runs. Start the Compose stack first, then ensure service API keys are available through the local setup: the script reads Sonarr, Radarr, and Prowlarr keys from each app's `config.xml` (or the corresponding `*_API_KEY` environment variable), and uses `JELLYFIN_API_KEY`, `HOMELAB_USERNAME`, and `HOMELAB_PASSWORD` from the local `.env`.
+
+The preview calls out Radarr's movie renaming policy and RSS interval. The naming format embeds the TMDb ID for Jellyfin matching; Jellyfin still fetches metadata itself. The first apply does not rename existing movie files.
 
 ```bash
 ./sonarr/bootstrap.py                         # Dry-run preview + precondition check

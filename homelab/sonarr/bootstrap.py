@@ -6,18 +6,18 @@
 #     "rich>=13.0.0",
 # ]
 # ///
-"""Sonarr, Prowlarr, and optional Radarr Inter-Service Bootstrap Manager.
+"""Sonarr, Radarr, and Prowlarr Inter-Service Bootstrap Manager.
 
-Idempotently configures Sonarr, Prowlarr, and Radarr (when present) via their REST APIs after
-validating upstream preconditions concurrently (Sonarr, Prowlarr, qBittorrent auth, Jellyfin API key):
+Idempotently configures Sonarr, Radarr, and Prowlarr via their REST APIs after
+validating upstream preconditions concurrently (Sonarr, Radarr, Prowlarr, qBittorrent auth, Jellyfin API key, movie root):
 1. Sonarr Media Management & Naming (hardlinks enabled, Episode renaming + `Season {season:00}`)
 2. Sonarr Root Folder (`{MEDIA_DIR}/tv`, defaulting to `/mnt/mango/media/tv`)
 3. Sonarr Indexer Config (`rssSyncInterval = 60` minutes)
 4. Sonarr -> qBittorrent Download Client (`http://qbittorrent:8080`, category `tv`)
 5. Sonarr -> Jellyfin Connect Notification (`http://jellyfin:8096`, `updateLibrary = True`)
-6. Radarr -> Jellyfin Connect Notification when Radarr is running
+6. Radarr movie setup, download client, and Jellyfin notification
 7. Prowlarr -> Sonarr App Sync (`fullSync`, TV + Anime categories)
-8. Prowlarr Baseline Indexer (`Nyaa.si` via schema template + immediate `ApplicationIndexerSync`)
+8. Prowlarr baseline indexer (`Nyaa.si`) and recoverable application-indexer sync
 """
 
 from __future__ import annotations
@@ -27,9 +27,11 @@ import concurrent.futures
 import contextlib
 import os
 import sys
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
+from urllib.parse import urlencode
 
 import httpx
 from rich.console import Console
@@ -41,6 +43,9 @@ SYNC_CATEGORIES = [5000, 5010, 5020, 5030, 5040, 5045, 5050, 5070]
 ANIME_SYNC_CATEGORIES = [5070]
 _PROBE_TIMEOUT = httpx.Timeout(10.0, connect=2.0)
 _RECONCILE_TIMEOUT = httpx.Timeout(20.0, connect=2.0)
+_SYNC_POLL_INTERVAL = 2.0
+_SYNC_TIMEOUT = 90.0
+RADARR_SYNC_CATEGORIES = [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080, 2090]
 
 
 class ArrBootstrapConfig(NamedTuple):
@@ -48,6 +53,7 @@ class ArrBootstrapConfig(NamedTuple):
     env_file: Path
     media_dir: str
     tv_root_folder: str
+    movie_root_folder: str
     sonarr_url: str
     radarr_url: str
     prowlarr_url: str
@@ -83,6 +89,7 @@ class _ServarrProbeSpec(NamedTuple):
     api_ver: str
     api_key: str | None
     config_xml: Path
+    expected_app_name: str | None = None
 
 
 class _ConfigSpec(NamedTuple):
@@ -196,6 +203,7 @@ def load_bootstrap_config(
         env_file=resolved_env,
         media_dir=media_dir,
         tv_root_folder=f"{media_dir}/tv",
+        movie_root_folder=f"{media_dir}/movies",
         sonarr_url=resolve_url("sonarr", 8989, env),
         radarr_url=resolve_url("radarr", 7878, env),
         prowlarr_url=resolve_url("prowlarr", 9696, env),
@@ -244,7 +252,12 @@ def _probe_servarr(client: httpx.Client, spec: _ServarrProbeSpec) -> Preconditio
     try:
         resp = client.get(f"{spec.base_url}{endpoint}", headers={"X-Api-Key": spec.api_key})
         if resp.status_code == 200:
-            ver = _json_dict(resp, endpoint).get("version", "unknown")
+            data = _json_dict(resp, endpoint)
+            ver = data.get("version")
+            if spec.expected_app_name and data.get("appName") != spec.expected_app_name:
+                return PreconditionResult(spec.label, False, f"Expected {spec.expected_app_name}, got {data.get('appName') or 'unknown'}")
+            if not isinstance(ver, str) or not ver.strip():
+                return PreconditionResult(spec.label, False, f"Missing version in {spec.label} response")
             return PreconditionResult(spec.label, True, f"Reachable (v{ver}) at {spec.base_url}")
         return PreconditionResult(spec.label, False, f"HTTP {resp.status_code} from {spec.base_url}")
     except (httpx.HTTPError, RuntimeError) as exc:
@@ -322,25 +335,38 @@ def check_preconditions(
             api_key=cfg.prowlarr_api_key,
             config_xml=cfg.prowlarr_config_xml,
         )
+        radarr_probe = _ServarrProbeSpec(
+            label="Radarr API",
+            service_slug="radarr",
+            base_url=cfg.radarr_url,
+            api_ver="v3",
+            api_key=cfg.radarr_api_key,
+            config_xml=cfg.radarr_config_xml,
+            expected_app_name="Radarr",
+        )
         probes = [
             lambda: _probe_servarr(active_client, sonarr_probe),
+            lambda: _probe_servarr(active_client, radarr_probe),
             lambda: _probe_servarr(active_client, prowlarr_probe),
             lambda: _probe_qbittorrent(active_client, cfg),
             lambda: _probe_jellyfin(active_client, cfg),
+            lambda: _probe_radarr_root(cfg),
         ]
-        if cfg.radarr_api_key:
-            radarr_probe = _ServarrProbeSpec(
-                label="Radarr API",
-                service_slug="radarr",
-                base_url=cfg.radarr_url,
-                api_ver="v3",
-                api_key=cfg.radarr_api_key,
-                config_xml=cfg.radarr_config_xml,
-            )
-            probes.append(lambda: _probe_servarr(active_client, radarr_probe))
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(probes)) as pool:
             futures = [pool.submit(probe) for probe in probes]
             return [fut.result() for fut in futures]
+
+
+def _probe_radarr_root(cfg: ArrBootstrapConfig) -> PreconditionResult:
+    path = Path(cfg.movie_root_folder)
+    if not path.is_dir():
+        return PreconditionResult("Radarr Movie Root", False, f"Missing directory {path}; mount/provision it first")
+    media_path = Path(cfg.media_dir).resolve()
+    if not any(os.path.ismount(parent) for parent in (media_path, *media_path.parents) if parent != Path("/")):
+        return PreconditionResult("Radarr Movie Root", False, f"No mounted filesystem found for {media_path}; mount the media volume first")
+    if not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+        return PreconditionResult("Radarr Movie Root", False, f"Directory is not accessible for read/write: {path}")
+    return PreconditionResult("Radarr Movie Root", True, f"Directory exists and is writable: {path}")
 
 
 class _ApiClient(Protocol):
@@ -426,7 +452,16 @@ def _reconcile_provider(
     resp = client.get(spec.endpoint)
     resp.raise_for_status()
     items = _json_list(resp, spec.endpoint)
-    existing = next((item for item in items if item.get("implementation") == spec.implementation), None)
+    candidates = [item for item in items if item.get("implementation") == spec.implementation]
+    named = [item for item in candidates if item.get("name") == spec.resource_name]
+    if len(named) == 1:
+        existing = named[0]
+    elif len(candidates) == 1:
+        existing = candidates[0]
+    elif len(candidates) > 1:
+        raise RuntimeError(f"Ambiguous {spec.step_name}: multiple {spec.implementation} providers")
+    else:
+        existing = None
 
     if existing is None:
         if not dry_run:
@@ -437,6 +472,7 @@ def _reconcile_provider(
                 **spec.top_level,
                 "fields": [{"name": k, "value": v} for k, v in spec.desired_fields.items()],
             }
+            _test_provider(client, spec, payload)
             client.post(spec.endpoint, json=payload).raise_for_status()
         return StepResult(spec.step_name, True, spec.create_summary)
 
@@ -448,20 +484,25 @@ def _reconcile_provider(
     )
     health_ok = spec.health_sources.isdisjoint(unhealthy_sources)
 
-    if (
-        top_ok
-        and fields_ok
-        and health_ok
-        and (dry_run or client.post(f"{spec.endpoint}/test", json=existing).status_code in {200, 204})
-    ):
+    if top_ok and fields_ok and health_ok:
+        if dry_run:
+            return StepResult(spec.step_name, False, spec.ok_summary)
+        _test_provider(client, spec, existing)
         return StepResult(spec.step_name, False, spec.ok_summary)
 
     if not dry_run:
         updated = dict(existing)
         updated.update(spec.top_level)
         updated["fields"] = _merge_fields(existing.get("fields", []), spec.desired_fields)
+        _test_provider(client, spec, updated)
         client.put(f"{spec.endpoint}/{existing['id']}", json=updated).raise_for_status()
     return StepResult(spec.step_name, True, spec.update_summary)
+
+
+def _test_provider(client: _ApiClient, spec: _ProviderSpec, payload: dict[str, Any]) -> None:
+    response = client.post(f"{spec.endpoint}/test", json=payload)
+    if response.status_code not in {200, 204}:
+        raise RuntimeError(f"{spec.step_name} provider test failed (HTTP {response.status_code})")
 
 
 def reconcile_sonarr_media_management(client: _ApiClient, *, dry_run: bool) -> StepResult:
@@ -490,16 +531,57 @@ def reconcile_sonarr_naming(client: _ApiClient, *, dry_run: bool) -> StepResult:
 
 
 def reconcile_sonarr_root_folder(client: _ApiClient, tv_root_folder: str, *, dry_run: bool) -> StepResult:
+    return _reconcile_root_folder(client, tv_root_folder, step_name="Sonarr Root Folder", dry_run=dry_run)
+
+
+def _reconcile_root_folder(client: _ApiClient, root_folder: str, *, step_name: str, dry_run: bool) -> StepResult:
     endpoint = "/api/v3/rootfolder"
     resp = client.get(endpoint)
     resp.raise_for_status()
     existing_paths = {str(f.get("path", "")).rstrip("/") for f in _json_list(resp, endpoint)}
-    target = tv_root_folder.rstrip("/")
+    target = root_folder.rstrip("/")
     if target in existing_paths:
-        return StepResult("Sonarr Root Folder", False, f"Root folder '{target}' already configured")
+        return StepResult(step_name, False, f"Root folder '{target}' already configured")
     if not dry_run:
         client.post(endpoint, json={"path": target}).raise_for_status()
-    return StepResult("Sonarr Root Folder", True, f"Add root folder '{target}'")
+    return StepResult(step_name, True, f"Add root folder '{target}'")
+
+
+def reconcile_radarr_media_management(client: _ApiClient, *, dry_run: bool) -> StepResult:
+    return _reconcile_config(client, _ConfigSpec("Radarr Hardlinks", "/api/v3/config/mediamanagement", {"copyUsingHardlinks": True}, "copyUsingHardlinks is already enabled"), dry_run=dry_run)
+
+
+def reconcile_radarr_naming(client: _ApiClient, *, dry_run: bool) -> StepResult:
+    folder_format = "{Movie CleanTitle} ({Release Year}) [tmdbid-{TmdbId}]"
+    file_format = "{Movie CleanTitle} ({Release Year}) [tmdbid-{TmdbId}] - {{Edition Tags}} {[Quality Full]}{-Release Group}"
+    current_resp = client.get("/api/v3/config/naming")
+    current_resp.raise_for_status()
+    current = _json_dict(current_resp, "/api/v3/config/naming")
+    config_id = current.get("id")
+    if not isinstance(config_id, int):
+        raise TypeError("Radarr naming config response did not include its current id")
+    query = urlencode({
+        "id": config_id,
+        "renameMovies": "true",
+        "movieFolderFormat": folder_format,
+        "standardMovieFormat": file_format,
+    })
+    preview_resp = client.get(f"/api/v3/config/naming/examples?{query}")
+    preview_resp.raise_for_status()
+    preview = _json_dict(preview_resp, "/api/v3/config/naming/examples")
+    if not isinstance(preview.get("movieExample"), str) or not isinstance(preview.get("movieFolderExample"), str):
+        raise TypeError("Radarr movie naming preview did not return movie and folder examples")
+    result = _reconcile_config(client, _ConfigSpec(
+        "Radarr Movie Naming", "/api/v3/config/naming",
+        {"renameMovies": True, "movieFolderFormat": folder_format, "standardMovieFormat": file_format},
+        "TMDb-ID naming preview: " + preview["movieFolderExample"] + "/" + preview["movieExample"]), dry_run=dry_run)
+    if result.changed:
+        return result._replace(summary=f"{result.summary}; preview {preview['movieFolderExample']}/{preview['movieExample']}")
+    return result
+
+
+def reconcile_radarr_indexer_config(client: _ApiClient, *, dry_run: bool) -> StepResult:
+    return _reconcile_config(client, _ConfigSpec("Radarr RSS Sync", "/api/v3/config/indexer", {"rssSyncInterval": 60}, "rssSyncInterval is already 60 minutes"), dry_run=dry_run)
 
 
 def reconcile_sonarr_indexer_config(client: _ApiClient, *, dry_run: bool) -> StepResult:
@@ -638,6 +720,11 @@ def reconcile_radarr_jellyfin(
     return _reconcile_provider(client, spec, unhealthy_sources=unhealthy_sources or set(), dry_run=dry_run)
 
 
+def reconcile_radarr_qbittorrent(client: _ApiClient, username: str, password: str, *, unhealthy_sources: set[str] | None = None, dry_run: bool) -> StepResult:
+    spec = _ProviderSpec("Radarr -> qBittorrent", "/api/v3/downloadclient", frozenset({"DownloadClientCheck", "DownloadClientStatusCheck"}), "QBittorrent", "QBittorrentSettings", "qBittorrent", {"enable": True, "protocol": "torrent", "priority": 1, "removeCompletedDownloads": False, "removeFailedDownloads": False}, {"host": "qbittorrent", "port": 8080, "useSsl": False, "username": username, "password": password, "movieCategory": "radarr"}, "password", "Create qBittorrent download client (movie category radarr)", "qBittorrent client already configured and verified", "Update qBittorrent download client settings/credentials")
+    return _reconcile_provider(client, spec, unhealthy_sources=unhealthy_sources or set(), dry_run=dry_run)
+
+
 def reconcile_prowlarr_sonarr_app(
     client: _ApiClient,
     sonarr_api_key: str,
@@ -668,6 +755,11 @@ def reconcile_prowlarr_sonarr_app(
     return _reconcile_provider(client, spec, unhealthy_sources=unhealthy_sources or set(), dry_run=dry_run)
 
 
+def reconcile_prowlarr_radarr_app(client: _ApiClient, radarr_api_key: str, *, unhealthy_sources: set[str] | None = None, dry_run: bool) -> StepResult:
+    spec = _ProviderSpec("Prowlarr -> Radarr", "/api/v1/applications", frozenset({"ApplicationStatusCheck", "ApplicationCheck"}), "Radarr", "RadarrSettings", "Radarr", {"syncLevel": "fullSync", "enable": True}, {"prowlarrUrl": "http://prowlarr:9696", "baseUrl": "http://radarr:7878", "apiKey": radarr_api_key, "syncCategories": [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080, 2090]}, "apiKey", "Link Radarr application in Prowlarr (fullSync)", "Radarr application sync already configured and verified", "Update Radarr application sync settings/API key")
+    return _reconcile_provider(client, spec, unhealthy_sources=unhealthy_sources or set(), dry_run=dry_run)
+
+
 def reconcile_prowlarr_nyaa_indexer(client: _ApiClient, *, dry_run: bool) -> StepResult:
     endpoint = "/api/v1/indexer"
     resp = client.get(endpoint)
@@ -693,9 +785,64 @@ def reconcile_prowlarr_nyaa_indexer(client: _ApiClient, *, dry_run: bool) -> Ste
             "priority": template.get("priority") or 25,
         }
         client.post(endpoint, json=payload).raise_for_status()
-        client.post("/api/v1/command", json={"name": "ApplicationIndexerSync"}).raise_for_status()
+    return StepResult("Prowlarr -> Nyaa.si", True, "Add Nyaa.si indexer")
 
-    return StepResult("Prowlarr -> Nyaa.si", True, "Add Nyaa.si indexer and trigger ApplicationIndexerSync")
+
+def reconcile_prowlarr_radarr_indexer_sync(
+    prowlarr: _ApiClient,
+    radarr: _ApiClient,
+    *,
+    dry_run: bool,
+) -> StepResult:
+    """Sync Prowlarr indexers to Radarr when the configured movie catalog has drifted.
+
+    Comparing the expected eligible names against Radarr makes this self-healing:
+    an interrupted command is retried on the next apply. A new stack with no
+    eligible indexers is healthy and does not enqueue a command.
+    """
+    prowlarr_resp = prowlarr.get("/api/v1/indexer")
+    prowlarr_resp.raise_for_status()
+    radarr_resp = radarr.get("/api/v3/indexer")
+    radarr_resp.raise_for_status()
+    expected: set[str] = set()
+    for item in _json_list(prowlarr_resp, "/api/v1/indexer"):
+        if not item.get("enable", True) or not isinstance(item.get("name"), str):
+            continue
+        categories = item.get("categories", [])
+        if not categories:
+            categories = item.get("capabilities", {}).get("categories", [])
+        category_ids = {
+            category.get("id") if isinstance(category, dict) else category
+            for category in categories
+        }
+        if category_ids & set(RADARR_SYNC_CATEGORIES):
+            expected.add(item["name"])
+    present = {item.get("name") for item in _json_list(radarr_resp, "/api/v3/indexer")}
+    missing = sorted(expected - present)
+    if not missing:
+        return StepResult("Prowlarr -> Radarr Indexer Sync", False, "All eligible movie indexers are present in Radarr")
+    summary = f"Sync {len(missing)} eligible movie indexer(s) into Radarr"
+    if dry_run:
+        return StepResult("Prowlarr -> Radarr Indexer Sync", True, summary)
+
+    response = prowlarr.post("/api/v1/command", json={"name": "ApplicationIndexerSync"})
+    response.raise_for_status()
+    command = _json_dict(response, "/api/v1/command")
+    command_id = command.get("id")
+    if not isinstance(command_id, int):
+        raise TypeError("Prowlarr ApplicationIndexerSync response did not include a command id")
+    deadline = time.monotonic() + _SYNC_TIMEOUT
+    while time.monotonic() < deadline:
+        poll = prowlarr.get(f"/api/v1/command/{command_id}")
+        poll.raise_for_status()
+        state = _json_dict(poll, f"/api/v1/command/{command_id}")
+        status = str(state.get("status", "")).lower()
+        if status == "completed":
+            return StepResult("Prowlarr -> Radarr Indexer Sync", True, f"{summary}; command completed")
+        if status in {"failed", "aborted", "canceled", "cancelled"}:
+            raise RuntimeError(f"Prowlarr ApplicationIndexerSync command {command_id} {status}")
+        time.sleep(_SYNC_POLL_INTERVAL)
+    raise RuntimeError(f"Prowlarr ApplicationIndexerSync command {command_id} did not finish within {_SYNC_TIMEOUT:.0f}s")
 
 
 def _run_sonarr_track(
@@ -749,6 +896,7 @@ def _run_prowlarr_track(
 ) -> list[StepResult]:
     assert cfg.prowlarr_api_key is not None
     assert cfg.sonarr_api_key is not None
+    assert cfg.radarr_api_key is not None
     with contextlib.ExitStack() as stack:
         if client is None:
             api_client: _ApiClient = stack.enter_context(
@@ -762,46 +910,35 @@ def _run_prowlarr_track(
         else:
             api_client = _ServarrClient(client, cfg.prowlarr_url, cfg.prowlarr_api_key)
         unhealthy = _unhealthy_sources(api_client, "v1")
-        return [
+        steps = [
             reconcile_prowlarr_sonarr_app(
                 api_client,
                 cfg.sonarr_api_key,
                 unhealthy_sources=unhealthy,
                 dry_run=dry_run,
             ),
+            reconcile_prowlarr_radarr_app(api_client, cfg.radarr_api_key, unhealthy_sources=unhealthy, dry_run=dry_run),
             reconcile_prowlarr_nyaa_indexer(api_client, dry_run=dry_run),
         ]
+        if client is None:
+            radarr_client: _ApiClient = stack.enter_context(httpx.Client(
+                base_url=cfg.radarr_url,
+                headers={"X-Api-Key": cfg.radarr_api_key},
+                timeout=_RECONCILE_TIMEOUT,
+                transport=transport,
+            ))
+        else:
+            radarr_client = _ServarrClient(client, cfg.radarr_url, cfg.radarr_api_key)
+        steps.append(reconcile_prowlarr_radarr_indexer_sync(api_client, radarr_client, dry_run=dry_run))
+        return steps
 
 
-def _run_radarr_track(
-    cfg: ArrBootstrapConfig,
-    *,
-    dry_run: bool,
-    transport: httpx.BaseTransport | None,
-    client: httpx.Client | None = None,
-) -> list[StepResult]:
+def _run_radarr_track(cfg: ArrBootstrapConfig, *, dry_run: bool, transport: httpx.BaseTransport | None, client: httpx.Client | None = None) -> list[StepResult]:
     assert cfg.radarr_api_key is not None
     with contextlib.ExitStack() as stack:
-        if client is None:
-            api_client: _ApiClient = stack.enter_context(
-                httpx.Client(
-                    base_url=cfg.radarr_url,
-                    headers={"X-Api-Key": cfg.radarr_api_key},
-                    timeout=_RECONCILE_TIMEOUT,
-                    transport=transport,
-                )
-            )
-        else:
-            api_client = _ServarrClient(client, cfg.radarr_url, cfg.radarr_api_key)
+        api_client: _ApiClient = stack.enter_context(httpx.Client(base_url=cfg.radarr_url, headers={"X-Api-Key": cfg.radarr_api_key}, timeout=_RECONCILE_TIMEOUT, transport=transport)) if client is None else _ServarrClient(client, cfg.radarr_url, cfg.radarr_api_key)
         unhealthy = _unhealthy_sources(api_client, "v3")
-        return [
-            reconcile_radarr_jellyfin(
-                api_client,
-                cfg.jellyfin_api_key,
-                unhealthy_sources=unhealthy,
-                dry_run=dry_run,
-            )
-        ]
+        return [reconcile_radarr_media_management(api_client, dry_run=dry_run), reconcile_radarr_naming(api_client, dry_run=dry_run), reconcile_radarr_indexer_config(api_client, dry_run=dry_run), _reconcile_root_folder(api_client, cfg.movie_root_folder, step_name="Radarr Movie Root", dry_run=dry_run), reconcile_radarr_qbittorrent(api_client, cfg.homelab_username, cfg.homelab_password, unhealthy_sources=unhealthy, dry_run=dry_run), reconcile_radarr_jellyfin(api_client, cfg.jellyfin_api_key, unhealthy_sources=unhealthy, dry_run=dry_run)]
 
 
 def run_reconciliation(
@@ -811,17 +948,15 @@ def run_reconciliation(
     transport: httpx.BaseTransport | None = None,
     client: httpx.Client | None = None,
 ) -> list[StepResult]:
-    """Run Sonarr, Prowlarr, and Radarr (when available) bootstrap tracks concurrently."""
-    if not cfg.sonarr_api_key or not cfg.prowlarr_api_key:
-        raise RuntimeError("Sonarr and Prowlarr API keys are required before reconciliation")
+    """Run the required Sonarr, Radarr, and Prowlarr bootstrap tracks concurrently."""
+    if not cfg.sonarr_api_key or not cfg.radarr_api_key or not cfg.prowlarr_api_key:
+        raise RuntimeError("Sonarr, Radarr, and Prowlarr API keys are required before reconciliation")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         s_fut = pool.submit(_run_sonarr_track, cfg, dry_run=dry_run, transport=transport, client=client)
         p_fut = pool.submit(_run_prowlarr_track, cfg, dry_run=dry_run, transport=transport, client=client)
-        futures = [s_fut, p_fut]
-        if cfg.radarr_api_key:
-            futures.append(pool.submit(_run_radarr_track, cfg, dry_run=dry_run, transport=transport, client=client))
-        return [result for future in futures for result in future.result()]
+        r_fut = pool.submit(_run_radarr_track, cfg, dry_run=dry_run, transport=transport, client=client)
+        return [*s_fut.result(), *p_fut.result(), *r_fut.result()]
 
 
 # ==============================================================================
@@ -838,6 +973,7 @@ def _render_info_table(cfg: ArrBootstrapConfig, preconditions: list[Precondition
         (".env File", format_path(cfg.env_file)),
         ("MEDIA_DIR", cfg.media_dir),
         ("TV Root Folder", cfg.tv_root_folder),
+        ("Movie Root Folder", cfg.movie_root_folder),
         ("Sonarr URL", cfg.sonarr_url),
         ("Sonarr API Key", mask_secret(cfg.sonarr_api_key)),
         ("Radarr URL", cfg.radarr_url),
@@ -866,8 +1002,9 @@ def _render_execution(
 ) -> int:
     mode_label = "[bold yellow](DRY RUN)[/]" if dry_run else "[bold green](APPLY)[/]"
     prefix = "[bold cyan]\\[sonarr/bootstrap][/]"
-    console.print(f"{prefix} {mode_label} Bootstrapping Sonarr + Prowlarr + Radarr (when available)")
-    console.print(f"{prefix} TV Root Folder: [magenta]{cfg.tv_root_folder}[/]\n")
+    console.print(f"{prefix} {mode_label} Bootstrapping Sonarr + Radarr + Prowlarr")
+    console.print(f"{prefix} TV Root Folder: [magenta]{cfg.tv_root_folder}[/]")
+    console.print(f"{prefix} Movie Root Folder: [magenta]{cfg.movie_root_folder}[/]\n")
 
     console.print("[bold]Preconditions:[/]")
     for pre in preconditions:
@@ -902,14 +1039,15 @@ def _render_execution(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Sonarr, Prowlarr, and optional Radarr Inter-Service Bootstrap Manager")
-    parser.add_argument(
+    parser = argparse.ArgumentParser(description="Sonarr, Radarr, and Prowlarr Inter-Service Bootstrap Manager")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "-a",
         "--apply",
         action="store_true",
-        help="Apply changes to Sonarr, Prowlarr, and Radarr when available (default: dry-run preview)",
+        help="Apply changes to Sonarr, Radarr, and Prowlarr (default: dry-run preview)",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview changes without modifying services (default behavior)",

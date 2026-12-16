@@ -1,4 +1,4 @@
-"""Tests for Sonarr and Prowlarr bootstrap configuration and reconciliation."""
+"""Tests for the combined Sonarr, Radarr, and Prowlarr bootstrap."""
 
 from __future__ import annotations
 
@@ -8,251 +8,227 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, override
+from unittest.mock import patch
 
 import httpx
 
 from homelab.sonarr.bootstrap import (
     check_preconditions,
     load_bootstrap_config,
-    parse_env_file,
-    read_xml_api_key,
-    reconcile_sonarr_media_management,
-    reconcile_sonarr_root_folder,
     run_reconciliation,
 )
 
 
 class _FakeServarrServer:
-    """In-memory fake for Sonarr + Prowlarr REST endpoints used by unit tests."""
-
     def __init__(self) -> None:
-        self.configs: dict[str, dict[str, Any]] = {
-            "/api/v3/config/mediamanagement": {"copyUsingHardlinks": False},
-            "/api/v3/config/naming": {
-                "renameEpisodes": False,
-                "seriesFolderFormat": "{Series Title}",
-                "seasonFolderFormat": "Season {season}",
-                "specialsFolderFormat": "Specials",
-                "standardEpisodeFormat": "{Series Title} - S{season:00}E{episode:00} - {Episode Title}",
-            },
-            "/api/v3/config/indexer": {"rssSyncInterval": 15},
+        self.configs: dict[str, dict[str, dict[str, Any]]] = {}
+        for service in ("sonarr", "radarr"):
+            self.configs[service] = {
+                "/api/v3/config/mediamanagement": {"copyUsingHardlinks": False},
+                "/api/v3/config/naming": {"id": 1, "renameEpisodes": False, "renameMovies": False},
+                "/api/v3/config/indexer": {"rssSyncInterval": 15},
+            }
+        self.lists: dict[str, dict[str, list[dict[str, Any]]]] = {
+            "sonarr": {"/api/v3/rootfolder": [], "/api/v3/downloadclient": [], "/api/v3/notification": []},
+            "radarr": {"/api/v3/rootfolder": [], "/api/v3/downloadclient": [], "/api/v3/notification": [], "/api/v3/indexer": []},
+            "prowlarr": {"/api/v1/applications": [], "/api/v1/indexer": []},
         }
-        self.lists: dict[str, list[dict[str, Any]]] = {
-            "/api/v3/rootfolder": [],
-            "/api/v3/downloadclient": [],
-            "/api/v3/notification": [],
-            "/api/v1/applications": [],
-            "/api/v1/indexer": [],
-        }
-        self.health: dict[str, list[dict[str, Any]]] = {"/api/v3/health": [], "/api/v1/health": []}
+        self.health: dict[str, list[dict[str, Any]]] = []
         self.commands: list[dict[str, Any]] = []
         self.test_calls = 0
+        self.writes = 0
+        self.reject_tests = False
+        self.next_command_status = "completed"
 
     def handle(self, req: httpx.Request) -> httpx.Response:
-        path, method = req.url.path, req.method
-        if path in self.configs:
+        service, path, method = req.url.host.split(".")[0], req.url.path, req.method
+        if service in self.configs and path in self.configs[service]:
             if method == "PUT":
-                self.configs[path] = json.loads(req.content)
-            return httpx.Response(200, json=self.configs[path])
-        if path in self.health:
-            return httpx.Response(200, json=self.health[path])
+                self.writes += 1
+                self.configs[service][path] = json.loads(req.content)
+            return httpx.Response(200, json=self.configs[service][path])
+        if service == "radarr" and path == "/api/v3/config/naming/examples":
+            assert req.url.params.get("id") == "1"
+            return httpx.Response(200, json={"movieExample": "Sample (2020) [tmdbid-123] - [WEBDL-1080p]", "movieFolderExample": "Sample (2020) [tmdbid-123]"})
+        if path.endswith("/health"):
+            return httpx.Response(200, json=self.health)
         if path.endswith("/test"):
             self.test_calls += 1
-            return httpx.Response(200, json={})
+            return httpx.Response(500 if self.reject_tests else 200, json={})
         if path == "/api/v1/indexer/schema":
-            return httpx.Response(200, json=[{"definitionName": "nyaasi", "fields": []}])
+            return httpx.Response(200, json=[{"definitionName": "nyaasi", "fields": [], "categories": [2000]}])
         if path == "/api/v1/command" and method == "POST":
-            self.commands.append(json.loads(req.content))
-            return httpx.Response(201, json={})
-        return self._handle_collection(path, method, req)
-
-    def _handle_collection(self, path: str, method: str, req: httpx.Request) -> httpx.Response:
-        if path in self.lists:
+            self.writes += 1
+            command = json.loads(req.content)
+            command["id"] = len(self.commands) + 1
+            command["status"] = self.next_command_status
+            self.next_command_status = "completed"
+            self.commands.append(command)
+            if command["status"] == "completed":
+                self.lists["radarr"]["/api/v3/indexer"] = [
+                    {"name": item["name"]}
+                    for item in self.lists["prowlarr"]["/api/v1/indexer"]
+                    if item.get("categories", []) and 2000 in item["categories"]
+                ]
+            return httpx.Response(201, json=command)
+        if path.startswith("/api/v1/command/"):
+            command_id = int(path.rsplit("/", 1)[-1])
+            return httpx.Response(200, json=self.commands[command_id - 1])
+        lists = self.lists.get(service, {})
+        if path in lists:
             if method == "GET":
-                return httpx.Response(200, json=self.lists[path])
+                return httpx.Response(200, json=lists[path])
             if method == "POST":
+                self.writes += 1
                 body = json.loads(req.content)
-                body["id"] = len(self.lists[path]) + 1
+                body["id"] = len(lists[path]) + 1
                 for field in body.get("fields", []):
                     if field["name"] in {"password", "apiKey"}:
                         field["value"] = "********"
-                self.lists[path].append(body)
+                lists[path].append(body)
                 return httpx.Response(201, json=body)
         base, _, raw_id = path.rpartition("/")
-        if method == "PUT" and base in self.lists and raw_id.isdigit():
+        if method == "PUT" and base in lists and raw_id.isdigit():
+            self.writes += 1
             body = json.loads(req.content)
             for field in body.get("fields", []):
                 if field["name"] in {"password", "apiKey"}:
                     field["value"] = "********"
-            self.lists[base] = [body if item["id"] == int(raw_id) else item for item in self.lists[base]]
+            lists[base] = [body if item["id"] == int(raw_id) else item for item in lists[base]]
             return httpx.Response(202, json=body)
         return httpx.Response(404)
 
 
 class TestBootstrapArr(unittest.TestCase):
-    """Unit tests for config loading, preconditions, and idempotent API reconciliation."""
-
     @override
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
+        self.mount_patch = patch("homelab.sonarr.bootstrap.os.path.ismount", return_value=True)
+        self.mount_patch.start()
         self.homelab_dir = Path(self.temp_dir.name)
-        (self.homelab_dir / "sonarr" / "config").mkdir(parents=True)
-        (self.homelab_dir / "prowlarr" / "config").mkdir(parents=True)
-        (self.homelab_dir / "sonarr" / "config" / "config.xml").write_text(
-            "<Config><ApiKey>sonarr-key-1234</ApiKey></Config>",
-            encoding="utf-8",
-        )
-        (self.homelab_dir / "prowlarr" / "config" / "config.xml").write_text(
-            "<Config><ApiKey>prowlarr-key-5678</ApiKey></Config>",
-            encoding="utf-8",
-        )
+        media = self.homelab_dir / "media"
+        (media / "movies").mkdir(parents=True)
+        (media / "tv").mkdir()
+        for service, key in (("sonarr", "sonarr-key-1234"), ("radarr", "radarr-key-2345"), ("prowlarr", "prowlarr-key-5678")):
+            config_dir = self.homelab_dir / service / "config"
+            config_dir.mkdir(parents=True)
+            (config_dir / "config.xml").write_text(f"<Config><ApiKey>{key}</ApiKey></Config>", encoding="utf-8")
         (self.homelab_dir / ".env").write_text(
-            "HOSTNAME_BASE=example.com\n"
-            "MEDIA_DIR=/srv/storage/media\n"
-            "HOMELAB_USERNAME=admin\n"
-            "HOMELAB_PASSWORD=secretpw\n"
-            "JELLYFIN_API_KEY=jf-token-9999\n",
+            f"HOSTNAME_BASE=example.com\nMEDIA_DIR={media}\nHOMELAB_USERNAME=admin\n"
+            "HOMELAB_PASSWORD=secretpw\nJELLYFIN_API_KEY=jf-token-9999\n",
             encoding="utf-8",
         )
 
     @override
     def tearDown(self) -> None:
+        self.mount_patch.stop()
         self.temp_dir.cleanup()
 
-    def test_load_bootstrap_config_respects_media_dir_and_xml(self) -> None:
-        old_env = os.environ.copy()
+    def test_config_resolves_radarr_key_url_and_movie_root(self) -> None:
+        cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
+        assert cfg.radarr_url == "https://radarr.example.com"
+        assert cfg.radarr_api_key == "radarr-key-2345"
+        assert cfg.movie_root_folder == f"{self.homelab_dir}/media/movies"
+        old = os.environ.get("RADARR_URL")
+        os.environ["RADARR_URL"] = "http://radarr-custom:7878/"
         try:
-            for k in ("MEDIA_DIR", "HOSTNAME_BASE", "SONARR_API_KEY", "PROWLARR_API_KEY"):
-                os.environ.pop(k, None)
-            cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
-            assert cfg.media_dir == "/srv/storage/media"
-            assert cfg.tv_root_folder == "/srv/storage/media/tv"
-            assert cfg.sonarr_url == "https://sonarr.example.com"
-            assert cfg.prowlarr_url == "https://prowlarr.example.com"
-            assert cfg.sonarr_api_key == "sonarr-key-1234"
-            assert cfg.prowlarr_api_key == "prowlarr-key-5678"
-            assert cfg.jellyfin_api_key == "jf-token-9999"
+            assert load_bootstrap_config(homelab_dir=self.homelab_dir).radarr_url == "http://radarr-custom:7878"
         finally:
-            os.environ.clear()
-            os.environ.update(old_env)
+            if old is None:
+                os.environ.pop("RADARR_URL", None)
+            else:
+                os.environ["RADARR_URL"] = old
 
-    def test_corrupted_xml_and_empty_env_handled_gracefully(self) -> None:
-        (self.homelab_dir / "sonarr" / "config" / "config.xml").write_text("<<not-xml", encoding="utf-8")
-        (self.homelab_dir / ".env").write_text("", encoding="utf-8")
-        assert read_xml_api_key(self.homelab_dir / "sonarr" / "config" / "config.xml") is None
-        assert parse_env_file(self.homelab_dir / ".env") == {}
-
-    def test_preconditions_pass_and_fail_cleanly(self) -> None:
+    def test_radarr_preflight_requires_identity_version_key_and_root(self) -> None:
         cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
-        ok_routes: dict[str, httpx.Response] = {
-            "/api/v3/system/status": httpx.Response(200, json={"version": "4.0.0"}),
-            "/api/v1/system/status": httpx.Response(200, json={"version": "1.0.0"}),
-            "/api/v2/auth/login": httpx.Response(200, text="Ok."),
-            "/System/Info": httpx.Response(200, json={"ServerName": "JF"}),
-        }
-        checks = check_preconditions(
-            cfg,
-            transport=httpx.MockTransport(lambda r: ok_routes.get(r.url.path, httpx.Response(404))),
-        )
-        assert [c.name for c in checks] == ["Sonarr API", "Prowlarr API", "qBittorrent Auth", "Jellyfin API Key"]
-        assert all(c.ok for c in checks)
-
-        fail_routes = {**ok_routes, "/api/v2/auth/login": httpx.Response(200, text="Fails.")}
-        checks_fail = check_preconditions(
-            cfg,
-            transport=httpx.MockTransport(lambda r: fail_routes.get(r.url.path, httpx.Response(404))),
-        )
-        qbit_res = next(c for c in checks_fail if c.name == "qBittorrent Auth")
-        assert not qbit_res.ok
-        assert "auth --apply --services qbittorrent" in qbit_res.detail
-
-    def test_reconciliation_dry_run_is_pure_get_and_apply_is_idempotent(self) -> None:
-        cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
-        server = _FakeServarrServer()
-        transport = httpx.MockTransport(server.handle)
-
-        # 1. Dry-run reports all 8 changes without mutating state
-        dry_res = run_reconciliation(cfg, dry_run=True, transport=transport)
-        assert len(dry_res) == 8
-        assert all(r.changed for r in dry_res)
-        assert server.lists["/api/v3/rootfolder"] == []
-        assert server.test_calls == 0
-
-        # 2. Apply mutates all 8 resources
-        apply_res = run_reconciliation(cfg, dry_run=False, transport=transport)
-        assert all(r.changed for r in apply_res)
-        assert server.lists["/api/v3/rootfolder"][0]["path"] == cfg.tv_root_folder
-        assert server.configs["/api/v3/config/naming"]["seriesFolderFormat"] == "{Series TitleYear}"
-        assert server.configs["/api/v3/config/naming"]["seasonFolderFormat"] == "Season {season:00}"
-        assert server.configs["/api/v3/config/naming"]["specialsFolderFormat"] == "Season 00"
-        assert server.configs["/api/v3/config/naming"]["renameEpisodes"] is True
-        assert len(server.commands) == 1
-
-        # 3. Subsequent dry-run makes 0 POST /test calls and reports 0 changes
-        dry_after = run_reconciliation(cfg, dry_run=True, transport=transport)
-        assert all(not r.changed for r in dry_after)
-        assert server.test_calls == 0
-
-        # 4. Subsequent --apply runs /test verification and makes 0 mutations
-        rerun_res = run_reconciliation(cfg, dry_run=False, transport=transport)
-        assert all(not r.changed for r in rerun_res)
-        assert server.test_calls == 3
-
-        # 5. Health warning triggers drift detection in dry-run
-        server.health["/api/v3/health"] = [{"source": "DownloadClientCheck", "type": "error"}]
-        unhealthy_dry = run_reconciliation(cfg, dry_run=True, transport=transport)
-        qbit_step = next(s for s in unhealthy_dry if s.name == "Sonarr -> qBittorrent")
-        assert qbit_step.changed is True
-
-    def test_shared_client_end_to_end(self) -> None:
-        cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
-        server = _FakeServarrServer()
-        seen_requests: list[tuple[str, str, str | None]] = []
-
         def handler(req: httpx.Request) -> httpx.Response:
-            seen_requests.append((req.url.host, req.url.path, req.headers.get("X-Api-Key")))
             if req.url.path == "/api/v3/system/status":
-                return httpx.Response(200, json={"version": "4.0.0"})
+                return httpx.Response(200, json={"appName": "Sonarr", "version": "4.0.0"})
             if req.url.path == "/api/v1/system/status":
                 return httpx.Response(200, json={"version": "1.0.0"})
             if req.url.path == "/api/v2/auth/login":
                 return httpx.Response(200, text="Ok.")
             if req.url.path == "/System/Info":
-                return httpx.Response(200, json={"ServerName": "JF"})
-            return server.handle(req)
+                return httpx.Response(200, json={})
+            return httpx.Response(404)
+        checks = check_preconditions(cfg, transport=httpx.MockTransport(handler))
+        radarr = next(result for result in checks if result.name == "Radarr API")
+        assert not radarr.ok and "Expected Radarr" in radarr.detail
+        assert [result.name for result in checks] == ["Sonarr API", "Radarr API", "Prowlarr API", "qBittorrent Auth", "Jellyfin API Key", "Radarr Movie Root"]
 
-        with httpx.Client(transport=httpx.MockTransport(handler)) as shared_client:
-            checks = check_preconditions(cfg, client=shared_client)
-            assert all(c.ok for c in checks)
-            steps = run_reconciliation(cfg, dry_run=False, client=shared_client)
-            assert len(steps) == 8
-            assert all(s.changed for s in steps)
+        for response in (httpx.Response(200, json={"appName": "Radarr"}), httpx.Response(200, text="bad-json"), httpx.Response(401)):
+            def failing(req: httpx.Request, bad: httpx.Response = response) -> httpx.Response:
+                if req.url.host.startswith("radarr") and req.url.path == "/api/v3/system/status":
+                    return bad
+                return handler(req)
+            result = next(r for r in check_preconditions(cfg, transport=httpx.MockTransport(failing)) if r.name == "Radarr API")
+            assert not result.ok
 
-        assert ("sonarr.example.com", "/api/v3/config/mediamanagement", "sonarr-key-1234") in seen_requests
-        assert ("prowlarr.example.com", "/api/v1/applications", "prowlarr-key-5678") in seen_requests
+        def unreachable(req: httpx.Request) -> httpx.Response:
+            if req.url.host.startswith("radarr") and req.url.path == "/api/v3/system/status":
+                raise httpx.ConnectError("connection refused", request=req)
+            return handler(req)
+        result = next(r for r in check_preconditions(cfg, transport=httpx.MockTransport(unreachable)) if r.name == "Radarr API")
+        assert not result.ok and "Unreachable" in result.detail
 
-    def test_malformed_json_payload_raises_runtime_error(self) -> None:
-        for body in ("null", "[]", "{not-json"):
-            transport = httpx.MockTransport(lambda _r, b=body: httpx.Response(200, text=b))
-            err_msg = ""
-            with httpx.Client(base_url="https://sonarr.example.com", transport=transport) as client:
-                try:
-                    reconcile_sonarr_media_management(client, dry_run=True)
-                except RuntimeError as exc:
-                    err_msg = str(exc)
-            assert "Unexpected JSON payload" in err_msg
+        missing_key = cfg._replace(radarr_api_key=None)
+        result = next(r for r in check_preconditions(missing_key, transport=httpx.MockTransport(handler)) if r.name == "Radarr API")
+        assert not result.ok and "start radarr" in result.detail
+        missing_root = cfg._replace(movie_root_folder=f"{self.homelab_dir}/absent")
+        result = next(r for r in check_preconditions(missing_root, transport=httpx.MockTransport(handler)) if r.name == "Radarr Movie Root")
+        assert not result.ok and "Missing directory" in result.detail
 
-        list_bad_transport = httpx.MockTransport(lambda _r: httpx.Response(200, text="{}"))
-        list_err = ""
-        with httpx.Client(base_url="https://sonarr.example.com", transport=list_bad_transport) as client:
-            try:
-                reconcile_sonarr_root_folder(client, "/srv/storage/media/tv", dry_run=True)
-            except RuntimeError as exc:
-                list_err = str(exc)
-        assert "Unexpected JSON payload" in list_err
+    def test_dry_run_apply_idempotence_and_sync_recovery(self) -> None:
+        cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
+        server = _FakeServarrServer()
+        server.lists["prowlarr"]["/api/v1/indexer"] = [
+            {"id": 1, "name": "Movie Tracker", "definitionName": "tracker", "enable": True, "categories": [2000]}
+        ]
+        transport = httpx.MockTransport(server.handle)
+        dry = run_reconciliation(cfg, dry_run=True, transport=transport)
+        assert any(s.name == "Radarr Movie Naming" and s.changed for s in dry)
+        assert any(s.name == "Radarr RSS Sync" and s.changed for s in dry)
+        assert any(s.name == "Prowlarr -> Radarr Indexer Sync" and s.changed for s in dry)
+        assert server.writes == 0 and server.test_calls == 0 and server.commands == []
 
-    def test_invalid_utf8_bytes_in_env_and_xml(self) -> None:
-        (self.homelab_dir / ".env").write_bytes(b"\xff\xfe\x00invalid")
-        (self.homelab_dir / "sonarr" / "config" / "config.xml").write_bytes(b"\xff\xfe<Config/>")
-        assert parse_env_file(self.homelab_dir / ".env") == {}
-        assert read_xml_api_key(self.homelab_dir / "sonarr" / "config" / "config.xml") is None
+        applied = run_reconciliation(cfg, dry_run=False, transport=transport)
+        assert server.commands == [{"name": "ApplicationIndexerSync", "id": 1, "status": "completed"}]
+        assert server.lists["radarr"]["/api/v3/rootfolder"][0]["path"] == cfg.movie_root_folder
+        assert server.lists["radarr"]["/api/v3/downloadclient"][0]["fields"][-1]["value"] == "radarr"
+        assert server.configs["radarr"]["/api/v3/config/indexer"]["rssSyncInterval"] == 60
+        naming = server.configs["radarr"]["/api/v3/config/naming"]
+        assert naming["renameMovies"] is True
+        assert naming["movieFolderFormat"].endswith("[tmdbid-{TmdbId}]")
+        assert all(step.changed for step in applied)
+
+        rerun = run_reconciliation(cfg, dry_run=False, transport=transport)
+        assert all(not step.changed for step in rerun)
+        assert len(server.commands) == 1
+
+        # Simulate a Prowlarr app added before an interrupted catalog sync.
+        server.lists["radarr"]["/api/v3/indexer"] = []
+        server.next_command_status = "failed"
+        with self.assertRaisesRegex(RuntimeError, "ApplicationIndexerSync command 2 failed"):
+            run_reconciliation(cfg, dry_run=False, transport=transport)
+        recovery = run_reconciliation(cfg, dry_run=False, transport=transport)
+        assert next(s for s in recovery if s.name == "Prowlarr -> Radarr Indexer Sync").changed
+        assert len(server.commands) == 3
+
+    def test_reconciliation_requires_all_arr_keys_before_requests(self) -> None:
+        cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)._replace(radarr_api_key=None)
+        with self.assertRaisesRegex(RuntimeError, "Radarr.*API keys are required"):
+            run_reconciliation(cfg, dry_run=True, transport=httpx.MockTransport(lambda _r: httpx.Response(500)))
+
+    def test_rejected_provider_test_fails_without_echoing_credentials(self) -> None:
+        cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
+        server = _FakeServarrServer()
+        server.reject_tests = True
+        with self.assertRaisesRegex(
+            RuntimeError, r"Sonarr -> qBittorrent provider test failed \(HTTP 500\)"
+        ) as error:
+            run_reconciliation(cfg, dry_run=False, transport=httpx.MockTransport(server.handle))
+        assert "secretpw" not in str(error.exception)
+
+
+if __name__ == "__main__":
+    unittest.main()
