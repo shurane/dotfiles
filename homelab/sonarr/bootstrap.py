@@ -789,6 +789,32 @@ def reconcile_prowlarr_nyaa_indexer(client: _ApiClient, *, dry_run: bool) -> Ste
     return StepResult("Prowlarr -> Nyaa.si", True, "Add Nyaa.si indexer")
 
 
+def _indexer_definition_ids(item: dict[str, Any]) -> set[str]:
+    ids = {
+        str(item[key]).casefold()
+        for key in ("definitionId", "definitionName", "indexerId")
+        if item.get(key) not in (None, "")
+    }
+    for field in item.get("fields", []):
+        if field.get("name") in {"definitionId", "definitionName", "definitionFile", "indexerId"} and field.get("value"):
+            ids.add(str(field["value"]).casefold())
+    return ids
+
+
+def _normalized_indexer_name(item: dict[str, Any]) -> str:
+    name = str(item.get("name", "")).strip()
+    # Servarr apps append this exact suffix when Prowlarr manages the indexer.
+    return name.removesuffix(" (Prowlarr)").casefold()
+
+
+def _same_indexer(prowlarr_item: dict[str, Any], arr_item: dict[str, Any]) -> bool:
+    prowlarr_ids = _indexer_definition_ids(prowlarr_item)
+    arr_ids = _indexer_definition_ids(arr_item)
+    if prowlarr_ids and arr_ids:
+        return bool(prowlarr_ids & arr_ids)
+    return _normalized_indexer_name(prowlarr_item) == _normalized_indexer_name(arr_item)
+
+
 def reconcile_prowlarr_radarr_indexer_sync(
     prowlarr: _ApiClient,
     radarr: _ApiClient,
@@ -805,7 +831,7 @@ def reconcile_prowlarr_radarr_indexer_sync(
     prowlarr_resp.raise_for_status()
     radarr_resp = radarr.get("/api/v3/indexer")
     radarr_resp.raise_for_status()
-    expected: set[str] = set()
+    expected: list[dict[str, Any]] = []
     for item in _json_list(prowlarr_resp, "/api/v1/indexer"):
         if not item.get("enable", True) or not isinstance(item.get("name"), str):
             continue
@@ -817,9 +843,9 @@ def reconcile_prowlarr_radarr_indexer_sync(
             for category in categories
         }
         if category_ids & set(RADARR_SYNC_CATEGORIES):
-            expected.add(item["name"])
-    present = {item.get("name") for item in _json_list(radarr_resp, "/api/v3/indexer")}
-    missing = sorted(expected - present)
+            expected.append(item)
+    present = _json_list(radarr_resp, "/api/v3/indexer")
+    missing = [item for item in expected if not any(_same_indexer(item, configured) for configured in present)]
     if not missing:
         return StepResult("Prowlarr -> Radarr Indexer Sync", False, "All eligible movie indexers are present in Radarr")
     summary = f"Sync {len(missing)} eligible movie indexer(s) into Radarr"

@@ -13,6 +13,7 @@ from unittest.mock import patch
 import httpx
 
 from homelab.sonarr.bootstrap import (
+    _same_indexer,
     check_preconditions,
     load_bootstrap_config,
     run_reconciliation,
@@ -70,6 +71,8 @@ class _FakeServarrServer:
                     for item in self.lists["prowlarr"]["/api/v1/indexer"]
                     if item.get("categories", []) and 2000 in item["categories"]
                 ]
+                for item in self.lists["radarr"]["/api/v3/indexer"]:
+                    item["name"] += " (Prowlarr)"
             return httpx.Response(201, json=command)
         if path.startswith("/api/v1/command/"):
             command_id = int(path.rsplit("/", 1)[-1])
@@ -182,38 +185,59 @@ class TestBootstrapArr(unittest.TestCase):
         cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)
         server = _FakeServarrServer()
         server.lists["prowlarr"]["/api/v1/indexer"] = [
-            {"id": 1, "name": "Movie Tracker", "definitionName": "tracker", "enable": True, "categories": [2000]}
+            {"id": 1, "name": "Movie Tracker", "definitionName": "tracker", "enable": True, "categories": [2000]},
+            {"id": 2, "name": "Nyaa.si", "definitionName": "nyaasi", "enable": True, "categories": [2000]},
+        ]
+        server.lists["radarr"]["/api/v3/indexer"] = [
+            {"id": 1, "name": "Movie Tracker (Prowlarr)"},
+            {"id": 2, "name": "Nyaa.si (Prowlarr)"},
         ]
         transport = httpx.MockTransport(server.handle)
         dry = run_reconciliation(cfg, dry_run=True, transport=transport)
         assert any(s.name == "Radarr Movie Naming" and s.changed for s in dry)
         assert "tmdbid-123" in next(s.summary for s in dry if s.name == "Radarr Movie Naming")
         assert any(s.name == "Radarr RSS Sync" and s.changed for s in dry)
-        assert any(s.name == "Prowlarr -> Radarr Indexer Sync" and s.changed for s in dry)
+        assert not next(s for s in dry if s.name == "Prowlarr -> Radarr Indexer Sync").changed
         assert server.writes == 0 and server.test_calls == 0 and server.commands == []
 
         applied = run_reconciliation(cfg, dry_run=False, transport=transport)
-        assert server.commands == [{"name": "ApplicationIndexerSync", "id": 1, "status": "completed"}]
+        assert server.commands == []
         assert server.lists["radarr"]["/api/v3/rootfolder"][0]["path"] == cfg.movie_root_folder
         assert server.lists["radarr"]["/api/v3/downloadclient"][0]["fields"][-1]["value"] == "radarr"
         assert server.configs["radarr"]["/api/v3/config/indexer"]["rssSyncInterval"] == 60
         naming = server.configs["radarr"]["/api/v3/config/naming"]
         assert naming["renameMovies"] is True
         assert naming["movieFolderFormat"].endswith("[tmdbid-{TmdbId}]")
-        assert all(step.changed for step in applied)
+        assert next(s for s in applied if s.name == "Radarr Movie Naming").changed
+        assert next(s for s in applied if s.name == "Radarr RSS Sync").changed
+        assert not next(s for s in applied if s.name == "Prowlarr -> Radarr Indexer Sync").changed
 
         rerun = run_reconciliation(cfg, dry_run=False, transport=transport)
         assert all(not step.changed for step in rerun)
-        assert len(server.commands) == 1
+        assert len(server.commands) == 0
 
-        # Simulate a Prowlarr app added before an interrupted catalog sync.
-        server.lists["radarr"]["/api/v3/indexer"] = []
+        # Simulate a missing synced record and a failed sync; the next run retries it.
+        server.lists["radarr"]["/api/v3/indexer"].pop()
         server.next_command_status = "failed"
-        with self.assertRaisesRegex(RuntimeError, "ApplicationIndexerSync command 2 failed"):
+        with self.assertRaisesRegex(RuntimeError, "ApplicationIndexerSync command 1 failed"):
             run_reconciliation(cfg, dry_run=False, transport=transport)
         recovery = run_reconciliation(cfg, dry_run=False, transport=transport)
         assert next(s for s in recovery if s.name == "Prowlarr -> Radarr Indexer Sync").changed
-        assert len(server.commands) == 3
+        assert len(server.commands) == 2
+
+    def test_indexer_matching_strips_only_the_exact_prowlarr_suffix(self) -> None:
+        source = {"name": "The Pirate Bay"}
+        assert _same_indexer(source, {"name": "The Pirate Bay (Prowlarr)"})
+        assert not _same_indexer(source, {"name": "The Pirate Bay (Prowlarr Clone)"})
+        assert not _same_indexer(source, {"name": "The Pirate Bay (Other)"})
+        assert _same_indexer(
+            {"name": "Indexer A", "definitionName": "stable-id"},
+            {"name": "Indexer B", "definitionName": "stable-id"},
+        )
+        assert not _same_indexer(
+            {"name": "Indexer A", "definitionName": "stable-id"},
+            {"name": "Indexer A", "definitionName": "different-id"},
+        )
 
     def test_reconciliation_requires_all_arr_keys_before_requests(self) -> None:
         cfg = load_bootstrap_config(homelab_dir=self.homelab_dir)._replace(radarr_api_key=None)
