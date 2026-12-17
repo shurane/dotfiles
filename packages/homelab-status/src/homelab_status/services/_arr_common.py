@@ -9,11 +9,13 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import httpx
 from pydantic import TypeAdapter, ValidationError
+from rich.table import Table
 
 from homelab_status.models import HealthStatus, ServiceResult
 
 _ARR_LIST_PAYLOAD = TypeAdapter(list[dict[str, Any]])
 _ARR_DICT_PAYLOAD = TypeAdapter(dict[str, Any])
+_NAMING_ID_TOKEN = re.compile(r"\{([A-Za-z][A-Za-z0-9]*Id)\}", re.IGNORECASE)
 _ARR_LIST_ENDPOINTS = frozenset(
     {
         "health",
@@ -30,6 +32,16 @@ _ARR_LIST_ENDPOINTS = frozenset(
     }
 )
 _ARR_DICT_ENDPOINTS = frozenset({"queue", "mediamanagement", "naming", "indexerstats", "systemstatus"})
+
+
+@dataclass(slots=True)
+class ArrCheckItem:
+    """One shared deep health check row for a Servarr service."""
+
+    name: str
+    passed: bool
+    details: str
+    warning: bool = False
 
 if TYPE_CHECKING:
     from homelab_status.models import StatusContext
@@ -60,6 +72,63 @@ def format_arr_version(raw_version: str) -> str | None:
         return None
     m = re.match(r"^(\d+\.\d+(\.\d+)?)", v)
     return f"v{m.group(1)}" if m else (v if v.startswith("v") else f"v{v}")
+
+
+def extract_naming_id_tokens(formats: dict[str, str]) -> dict[str, list[str]]:
+    """Find identifier tokens by naming format, including tokens added by future Servarr versions."""
+    return {name: sorted(set(_NAMING_ID_TOKEN.findall(value)), key=str.casefold) for name, value in formats.items()}
+
+
+def collect_naming_formats(config: dict[str, Any], labels: dict[str, str] | None = None) -> dict[str, str]:
+    """Collect configured *arr naming formats, including fields added by future versions."""
+    known_labels = labels or {}
+    formats: dict[str, str] = {}
+    for key, value in config.items():
+        if key.endswith("Format") and isinstance(value, str):
+            name = known_labels.get(key)
+            if name is None:
+                words = re.sub(r"(?<!^)(?=[A-Z])", " ", key.removesuffix("Format"))
+                name = f"{words.title()} format"
+            formats[name] = value
+    return formats
+
+
+def display_naming_id_token(token: str) -> str:
+    """Format known external IDs consistently and leave future tokens visible."""
+    return {
+        "imdbid": "IMDb",
+        "tmdbid": "TMDb",
+        "tvdbid": "TVDB",
+        "tvmazeid": "TVMaze",
+    }.get(token.casefold(), token.removesuffix("Id"))
+
+
+def render_arr_checks_table(title: str, checks: list[ArrCheckItem], console: Any) -> None:
+    """Render a consistent detailed-check table for Sonarr and Radarr."""
+    table = Table(title=title, show_header=True, header_style="bold magenta")
+    table.add_column("Check", style="bold", width=30)
+    table.add_column("Status", width=10, justify="center")
+    table.add_column("Details", style="dim")
+    for item in checks:
+        if item.passed:
+            badge = "[bold green]PASS ✔[/bold green]"
+        elif item.warning:
+            badge = "[bold yellow]WARN ⚠[/bold yellow]"
+        else:
+            badge = "[bold red]FAIL ✖[/bold red]"
+        table.add_row(item.name, badge, item.details)
+    console.print()
+    console.print(table)
+    console.print()
+
+
+def format_arr_naming_id_branch(tokens_by_format: dict[str, list[str]]) -> str:
+    """Format the ID token summary branch identically for Sonarr and Radarr."""
+    tokens = sorted({token for values in tokens_by_format.values() for token in values}, key=str.casefold)
+    names = ", ".join(display_naming_id_token(token) for token in tokens) or "none configured"
+    style = "[bold cyan]" if tokens else "[dim]"
+    closing_style = "[/bold cyan]" if tokens else "[/dim]"
+    return f"🏷 Naming IDs: {style}{names}{closing_style}"
 
 
 def extract_health_alerts(health_items: list[dict[str, Any]]) -> tuple[list[str], list[str]]:

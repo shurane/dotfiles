@@ -8,21 +8,26 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 from rich.panel import Panel
-from rich.table import Table
 
 from homelab_status.common import format_bytes, format_connection_badge, format_route_line, render_command_header
 from homelab_status.models import ContainerName, HealthStatus, ServiceResult, StatusContext, TargetConnection
 from homelab_status.services._arr_common import (
+    ArrCheckItem,
     ArrContainerSnapshot,
     ArrServiceIdentity,
     authenticate_and_fetch_arr,
     build_arr_unhealthy_result,
+    collect_naming_formats,
+    display_naming_id_token,
     eval_auth_status,
     eval_container_lifecycle,
     eval_health_alert_status,
     extract_health_alerts,
+    extract_naming_id_tokens,
     fetch_arr_container_snapshot,
+    format_arr_naming_id_branch,
     format_arr_version,
+    render_arr_checks_table,
 )
 
 if TYPE_CHECKING:
@@ -48,12 +53,7 @@ SONARR_ENDPOINTS: dict[str, str] = {
 }
 
 
-@dataclass(slots=True)
-class SonarrCheckItem:
-    name: str
-    passed: bool
-    details: str
-    warning: bool = False
+SonarrCheckItem = ArrCheckItem
 
 
 @dataclass(slots=True)
@@ -81,6 +81,10 @@ class SonarrWiringSummary:
     series_folder_format: str = ""
     season_folder_format: str = ""
     specials_folder_format: str = ""
+    standard_episode_format: str = ""
+    daily_episode_format: str = ""
+    anime_episode_format: str = ""
+    naming_id_tokens: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -231,6 +235,18 @@ def _summarize_wiring(raw: SonarrRawData) -> SonarrWiringSummary:
         if isinstance(n, dict)
         and (n.get("implementation") == "MediaBrowser" or "jellyfin" in str(n.get("name", "")).lower())
     ]
+    naming_formats = collect_naming_formats(
+        raw.naming,
+        {
+            "seriesFolderFormat": "Series folder",
+            "seasonFolderFormat": "Season folder",
+            "specialsFolderFormat": "Specials folder",
+            "standardEpisodeFormat": "Standard episode",
+            "dailyEpisodeFormat": "Daily episode",
+            "animeEpisodeFormat": "Anime episode",
+        },
+    )
+    id_tokens_by_format = extract_naming_id_tokens(naming_formats)
     return SonarrWiringSummary(
         enabled_download_clients=enabled_clients,
         enabled_indexers=enabled_indexers,
@@ -242,6 +258,10 @@ def _summarize_wiring(raw: SonarrRawData) -> SonarrWiringSummary:
         series_folder_format=str(raw.naming.get("seriesFolderFormat", "")),
         season_folder_format=str(raw.naming.get("seasonFolderFormat", "")),
         specials_folder_format=str(raw.naming.get("specialsFolderFormat", "")),
+        standard_episode_format=naming_formats.get("Standard episode", ""),
+        daily_episode_format=naming_formats.get("Daily episode", ""),
+        anime_episode_format=naming_formats.get("Anime episode", ""),
+        naming_id_tokens=id_tokens_by_format,
     )
 
 
@@ -373,10 +393,26 @@ def _build_sonarr_wiring_checks(wiring: SonarrWiringSummary) -> list[SonarrCheck
                 details=(
                     f"Series: '{wiring.series_folder_format or 'default'}' • "
                     f"Season: '{wiring.season_folder_format or 'default'}' • "
-                    f"Specials: '{wiring.specials_folder_format or 'default'}'"
+                    f"Specials: '{wiring.specials_folder_format or 'default'}' • "
+                    f"Standard episode: '{wiring.standard_episode_format or 'default'}' • "
+                    f"Daily: '{wiring.daily_episode_format or 'default'}' • "
+                    f"Anime: '{wiring.anime_episode_format or 'default'}'"
                 ),
             )
         )
+    found_tokens = sorted({token for values in wiring.naming_id_tokens.values() for token in values}, key=str.casefold)
+    token_names = ", ".join(display_naming_id_token(token) for token in found_tokens) or "none configured"
+    per_format = "; ".join(
+        f"{name}: {', '.join(display_naming_id_token(token) for token in tokens) or 'none'}"
+        for name, tokens in wiring.naming_id_tokens.items()
+    )
+    items.append(
+        SonarrCheckItem(
+            name="Naming ID Tokens",
+            passed=True,
+            details=f"Detected: {token_names} • {per_format}",
+        )
+    )
     clients = wiring.enabled_download_clients
     items.append(
         SonarrCheckItem(
@@ -384,9 +420,7 @@ def _build_sonarr_wiring_checks(wiring: SonarrWiringSummary) -> list[SonarrCheck
             passed=bool(clients),
             warning=not clients,
             details=(
-                f"{len(clients)} enabled: {', '.join(clients)}"
-                if clients
-                else "0 enabled download clients configured"
+                f"{len(clients)} enabled: {', '.join(clients)}" if clients else "0 enabled download clients configured"
             ),
         )
     )
@@ -443,6 +477,10 @@ def _build_sonarr_raw_data_dict(report: SonarrDeepReport) -> dict[str, Any]:
             "series_folder_format": wiring.series_folder_format,
             "season_folder_format": wiring.season_folder_format,
             "specials_folder_format": wiring.specials_folder_format,
+            "standard_episode_format": wiring.standard_episode_format,
+            "daily_episode_format": wiring.daily_episode_format,
+            "anime_episode_format": wiring.anime_episode_format,
+            "naming_id_tokens": wiring.naming_id_tokens,
         },
         "queue": {
             "total_records": q.total_records,
@@ -543,23 +581,7 @@ def render_sonarr_deep_report(report: SonarrDeepReport, console: Console) -> Non
             border_style="magenta",
         )
 
-    table = Table(title="📺 Sonarr Service, Hardlinks & Wiring Status", show_header=True, header_style="bold magenta")
-    table.add_column("Check", style="bold", width=30)
-    table.add_column("Status", width=10, justify="center")
-    table.add_column("Details", style="dim")
-
-    for check in report.checks:
-        if check.passed:
-            badge = "[bold green]PASS ✔[/bold green]"
-        elif check.warning:
-            badge = "[bold yellow]WARN ⚠[/bold yellow]"
-        else:
-            badge = "[bold red]FAIL ✖[/bold red]"
-        table.add_row(check.name, badge, check.details)
-
-    console.print()
-    console.print(table)
-    console.print()
+    render_arr_checks_table("📺 Sonarr Service, Hardlinks & Wiring Status", report.checks, console)
 
     route_line = format_route_line(report.connection)
     cat = report.catalog
@@ -571,9 +593,7 @@ def render_sonarr_deep_report(report: SonarrDeepReport, console: Console) -> Non
         clients_str = ", ".join(wiring.enabled_download_clients) or "none"
         idx_str = ", ".join(wiring.enabled_indexers) or "none"
         jf_str = (
-            "enabled (updateLibrary)"
-            if wiring.jellyfin_connected and wiring.jellyfin_updates_library
-            else "inactive"
+            "enabled (updateLibrary)" if wiring.jellyfin_connected and wiring.jellyfin_updates_library else "inactive"
         )
         hl_str = "enabled" if wiring.copy_using_hardlinks else "disabled"
 
@@ -656,9 +676,11 @@ def _format_sonarr_branches(report: SonarrDeepReport) -> tuple[list[str], str]:
                 rf_items.append(f"[bold red]{rf.path} (INACCESSIBLE)[/bold red]")
         rf_part = ", ".join(rf_items)
 
+    hardlinks_check = next((check for check in report.checks if check.name == "Hardlinks & Atomic Mount"), None)
+    hardlinks_ok = hardlinks_check is not None and hardlinks_check.passed
     hl_part = (
         "[bold green]hardlinks on[/bold green]"
-        if wiring.copy_using_hardlinks
+        if hardlinks_ok
         else "[bold yellow]hardlinks OFF[/bold yellow]"
     )
     queue_branch = (
@@ -675,6 +697,7 @@ def _format_sonarr_branches(report: SonarrDeepReport) -> tuple[list[str], str]:
             f"[bold cyan]{cat.episode_files:,}[/bold cyan] episodes ([bold cyan]{size_str}[/bold cyan])"
         ),
         f"🔗 Wiring: {client_str} [dim]•[/dim] {idx_str} [dim]•[/dim] {jf_str}",
+        format_arr_naming_id_branch(wiring.naming_id_tokens),
         f"💾 Root: {rf_part} [dim]•[/dim] {hl_part}",
         queue_branch,
     ]

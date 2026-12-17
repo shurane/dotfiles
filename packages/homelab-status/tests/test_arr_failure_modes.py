@@ -11,7 +11,7 @@ import pytest
 from homelab_status.main import app
 from homelab_status.models import HealthStatus, StatusContext, TargetConnection
 from homelab_status.services.prowlarr import check_prowlarr, run_prowlarr_deep_check
-from homelab_status.services.sonarr import check_sonarr, run_sonarr_deep_check
+from homelab_status.services.sonarr import _format_sonarr_branches, check_sonarr, run_sonarr_deep_check
 from typer.testing import CliRunner
 
 runner = CliRunner()
@@ -143,9 +143,12 @@ def _sonarr_transport(
             ),
             "/api/v3/config/mediamanagement": {"copyUsingHardlinks": copy_using_hardlinks},
             "/api/v3/config/naming": {
-                "seriesFolderFormat": "{Series TitleYear}",
+                "seriesFolderFormat": "{Series TitleYear} {TvdbId}",
                 "seasonFolderFormat": "Season {season:00}",
                 "specialsFolderFormat": "Season 00",
+                "standardEpisodeFormat": "{Series Title} - S{season:00}E{episode:00} {TmdbId}",
+                "dailyEpisodeFormat": "{Series Title} - {Air-Date} {ImdbId}",
+                "animeEpisodeFormat": "{Series Title} - {absolute:00} {TvMazeId}",
             },
         }
         if response_overrides is not None and path in response_overrides:
@@ -304,6 +307,17 @@ async def test_deep_checks_healthy() -> None:
     assert sonarr_report.catalog.monitored_series == 1
     assert sonarr_report.catalog.episode_files == 16
     assert sonarr_report.wiring.copy_using_hardlinks is True
+    assert sonarr_report.wiring.naming_id_tokens == {
+        "Series folder": ["TvdbId"],
+        "Season folder": [],
+        "Specials folder": [],
+        "Standard episode": ["TmdbId"],
+        "Daily episode": ["ImdbId"],
+        "Anime episode": ["TvMazeId"],
+    }
+    sonarr_branches, _ = _format_sonarr_branches(sonarr_report)
+    naming_branch = next(branch for branch in sonarr_branches if "Naming IDs:" in branch)
+    assert all(token in naming_branch for token in ("TVDB", "IMDb", "TMDb", "TVMaze"))
 
     with _patch_async_client(_prowlarr_transport()):
         prowlarr_report = await run_prowlarr_deep_check(ctx)

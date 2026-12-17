@@ -3,11 +3,37 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from dataclasses import asdict
+from typing import TYPE_CHECKING, Any
 
-from homelab_status.common import format_bytes
+from rich.panel import Panel
+
+from homelab_status.common import (
+    format_bytes,
+    format_connection_badge,
+    format_route_line,
+    render_command_header,
+)
 from homelab_status.models import ContainerName, HealthStatus, ServiceResult, StatusContext
-from homelab_status.services._arr_common import authenticate_and_fetch_arr, extract_health_alerts
+from homelab_status.services._arr_common import (
+    ArrCheckItem,
+    ArrContainerSnapshot,
+    authenticate_and_fetch_arr,
+    collect_naming_formats,
+    display_naming_id_token,
+    eval_auth_status,
+    eval_container_lifecycle,
+    eval_health_alert_status,
+    extract_health_alerts,
+    extract_naming_id_tokens,
+    format_arr_naming_id_branch,
+    render_arr_checks_table,
+)
+
+if TYPE_CHECKING:
+    from rich.console import Console
+
+    from homelab_status.models import TargetConnection
 
 RADARR_ENDPOINTS = {
     "systemstatus": "/api/v3/system/status",
@@ -24,6 +50,41 @@ RADARR_ENDPOINTS = {
 MOVIE_ROOT = "/mnt/mango/media/movies"
 
 
+def render_radarr_deep_report(result: ServiceResult, connection: TargetConnection | None, console: Console) -> None:
+    """Render Radarr's detailed checks using the same table pattern as Sonarr."""
+    if connection:
+        render_command_header(
+            "🎞 Radarr Movie Automation Deep Health Inspector",
+            connection,
+            console,
+            border_style="magenta",
+        )
+    checks = result.raw_data.get("checks", [])
+    check_items = [ArrCheckItem(**item) for item in checks]
+    render_arr_checks_table("🎞 Radarr Service, Storage & Wiring Status", check_items, console)
+    route_line = format_route_line(connection)
+    if result.raw_data.get("all_passed", False):
+        verdict = Panel(
+            "[bold green]✔ RADARR MOVIE STORAGE, NAMING & WIRING CHECKS PASSED[/bold green]\n\n"
+            f"{route_line}"
+            f"• [bold]Catalog:[/bold] {result.summary}\n"
+            "• [bold]Details:[/bold] Root access, runtime permissions, hardlinks, indexers, and Jellyfin Connect "
+            "are listed above.",
+            title="[bold green]Status: HEALTHY & WIRED[/bold green]",
+            border_style="green",
+        )
+    else:
+        failed = sum(1 for item in checks if not item.get("passed") and not item.get("warning"))
+        verdict = Panel(
+            f"[bold red]✖ {failed} CRITICAL CHECK(S) FAILED[/bold red]\n\n"
+            f"{route_line}Review the table above for identity/authentication, root access, storage, or wiring issues.",
+            title="[bold red]Status: DEGRADED / UNHEALTHY[/bold red]",
+            border_style="red",
+        )
+    console.print(verdict)
+    console.print()
+
+
 def _field(item: dict[str, Any], name: str) -> Any:
     if name in item:
         return item[name]
@@ -34,6 +95,7 @@ async def check_radarr(ctx: StatusContext) -> ServiceResult:
     started = time.perf_counter()
     branches: list[str] = []
     different_filesystems = False
+    container_snapshot = ArrContainerSnapshot()
     if not ctx.no_docker:
         container = await ctx.get_container(ContainerName.RADARR, full=True)
         if container is None or getattr(container, "status", "unknown") != "running":
@@ -47,6 +109,12 @@ async def check_radarr(ctx: StatusContext) -> ServiceResult:
                 summary=f"Radarr container {state}",
                 branches=[f"[bold red]✖ Container {state}[/bold red]"],
             )
+        container_snapshot = ArrContainerSnapshot(
+            found=True,
+            status=getattr(container, "status", "unknown"),
+            health=getattr(container, "health", "none") or "none",
+            restart_count=getattr(container, "restart_count", 0),
+        )
         config = (getattr(container, "attrs", {}) or {}).get("Config", {})
         env = config.get("Env", []) if isinstance(config, dict) else []
         runtime_env = dict(item.split("=", 1) for item in env if isinstance(item, str) and "=" in item)
@@ -154,6 +222,13 @@ async def check_radarr(ctx: StatusContext) -> ServiceResult:
         has_tmdb = "{TmdbId}" in str(naming.get("movieFolderFormat", "")) and "{TmdbId}" in str(
             naming.get("standardMovieFormat", "")
         )
+        naming_formats = collect_naming_formats(
+            naming,
+            {"movieFolderFormat": "Movie folder", "standardMovieFormat": "Movie file"},
+        )
+        id_tokens_by_format = extract_naming_id_tokens(naming_formats)
+        id_tokens = sorted({token for values in id_tokens_by_format.values() for token in values}, key=str.casefold)
+        id_token_names = ", ".join(display_naming_id_token(token) for token in id_tokens) or "none configured"
         branches.append(
             "[green]✔ qBittorrent movieCategory=radarr[/green]"
             if qb_ok
@@ -194,15 +269,117 @@ async def check_radarr(ctx: StatusContext) -> ServiceResult:
         wiring_parts.append(f"{len(indexers)} indexer(s)")
         wiring_parts.append("Jellyfin Connect" if jellyfin else "Jellyfin Connect missing")
         root_summary = f"{MOVIE_ROOT} ({format_bytes(int(root.get('freeSpace', 0) or 0))} free)"
+        client_display = (
+            f"[bold green]{', '.join(client_names)}[/bold green]"
+            if client_names
+            else "[bold yellow]0 download clients[/bold yellow]"
+        )
+        indexer_display = (
+            f"[bold cyan]{len(indexers)} indexer(s)[/bold cyan]"
+            if indexers
+            else "[bold yellow]0 indexers[/bold yellow]"
+        )
+        jellyfin_display = "[bold green]Jellyfin Connect[/bold green]" if jellyfin else "[dim]Jellyfin inactive[/dim]"
+        root_display = (
+            f"[bold magenta]{MOVIE_ROOT}[/bold magenta] ({format_bytes(int(root.get('freeSpace', 0) or 0))} free)"
+        )
+        hardlink_display = (
+            "[bold green]hardlinks on[/bold green]"
+            if mm.get("copyUsingHardlinks") is True and not different_filesystems
+            else "[bold yellow]hardlinks OFF[/bold yellow]"
+        )
+        queue_display = (
+            f"📥 Queue: [bold yellow]{len(records)} active ({len(warnings)} warning/error)[/bold yellow]"
+            if warnings
+            else f"📥 Queue: [bold cyan]{len(records)}[/bold cyan] active"
+        )
         summary_branches = [
-            f"🎞 Movies: {len(movies)} total, {monitored} monitored, {files} files ({size / 1024**3:.2f} GiB)",
-            f"🔗 Wiring: {' • '.join(wiring_parts)}",
-            f"💾 Root: {root_summary} • hardlinks {'on' if mm.get('copyUsingHardlinks') is True else 'off'}",
-            f"📥 Queue: {len(records)} active" + (f" • {len(warnings)} warning/error" if warnings else ""),
-            "🏷 Naming: TMDb IDs on"
-            if naming.get("renameMovies") is True and has_tmdb
-            else "🏷 Naming: TMDb ID naming incomplete",
+            (
+                f"🎞 Movies: [bold cyan]{len(movies):,}[/bold cyan] total, "
+                f"[bold cyan]{monitored:,}[/bold cyan] monitored • [bold cyan]{files:,}[/bold cyan] files "
+                f"([bold cyan]{format_bytes(size)}[/bold cyan])"
+            ),
+            f"🔗 Wiring: {client_display} [dim]•[/dim] {indexer_display} [dim]•[/dim] {jellyfin_display}",
+            format_arr_naming_id_branch(id_tokens_by_format),
+            f"💾 Root: {root_display} [dim]•[/dim] {hardlink_display}",
+            queue_display,
         ]
+        lifecycle_ok, lifecycle_warning, lifecycle_details = eval_container_lifecycle(
+            container_snapshot, ContainerName.RADARR, no_docker=ctx.no_docker
+        )
+        auth_ok, auth_details = eval_auth_status(
+            result.auth_ok, result.auth_error, result.api_key, result.api_errors, ctx.username
+        )
+        health_ok, health_warning, health_details = eval_health_alert_status(
+            health_errors, health_warnings, "/api/v3/health"
+        )
+        checks = [
+            ArrCheckItem("Inspection Route", True, f"Connected via {format_connection_badge(ctx.connection)[0]}"),
+            ArrCheckItem("Container Lifecycle", lifecycle_ok, lifecycle_details, warning=lifecycle_warning),
+            ArrCheckItem("WebUI Auth & API Key", auth_ok, auth_details),
+            ArrCheckItem("Radarr Health Alerts", health_ok, health_details, warning=health_warning),
+            ArrCheckItem("Root Folders", True, f"Accessible: {root_summary}"),
+            ArrCheckItem(
+                "Hardlinks & Atomic Mount",
+                mm.get("copyUsingHardlinks") is True and not different_filesystems,
+                "copyUsingHardlinks enabled • root writable as runtime UID:GID "
+                + ("check skipped (--no-docker)" if ctx.no_docker else runtime_user)
+                + (" • same-filesystem probe skipped (--no-docker)" if ctx.no_docker else " • same filesystem")
+                if mm.get("copyUsingHardlinks") is True and not different_filesystems
+                else "Hardlinks are disabled or media and torrent paths are on different filesystems",
+                warning=mm.get("copyUsingHardlinks") is not True,
+            ),
+            ArrCheckItem(
+                "Movie Naming Format",
+                naming.get("renameMovies") is True and has_tmdb,
+                "; ".join(f"{name}: {value or 'default'}" for name, value in naming_formats.items()),
+                warning=naming.get("renameMovies") is not True or not has_tmdb,
+            ),
+            ArrCheckItem(
+                "Naming ID Tokens",
+                True,
+                f"Detected: {id_token_names} • "
+                + "; ".join(
+                    f"{name}: {', '.join(display_naming_id_token(token) for token in tokens) or 'none'}"
+                    for name, tokens in id_tokens_by_format.items()
+                ),
+            ),
+            ArrCheckItem(
+                "Download Clients",
+                bool(clients) and qb_ok,
+                f"{len(clients)} enabled: {', '.join(client_names) or 'none'} • "
+                + ("qBittorrent movieCategory=radarr" if qb_ok else "qBittorrent movieCategory=radarr missing"),
+                warning=not clients,
+            ),
+            ArrCheckItem(
+                "Synced Indexers",
+                bool(indexers),
+                f"{len(indexers)} enabled: {', '.join(indexer_names) or 'none'}",
+                warning=not indexers,
+            ),
+            ArrCheckItem(
+                "Jellyfin Connect",
+                bool(jellyfin),
+                "MediaBrowser notification enabled with onDownload and updateLibrary=True"
+                if jellyfin
+                else "Jellyfin MediaBrowser notification missing or onDownload/updateLibrary disabled",
+                warning=not jellyfin,
+            ),
+            ArrCheckItem(
+                "Movie Catalog",
+                True,
+                f"{monitored:,}/{len(movies):,} monitored • {files:,} files ({format_bytes(size)})",
+            ),
+            ArrCheckItem(
+                "Download Queue",
+                not warnings,
+                f"{total} active item(s) • {len(warnings)} warning/error(s)"
+                + (" • scan partial (max 100 checked)" if total > 100 else ""),
+                warning=bool(warnings) or total > 100,
+            ),
+        ]
+        all_passed = all(check.passed for check in checks if not check.warning)
+        diagnostics = [asdict(check) for check in checks]
         return ServiceResult(
             service_id="radarr",
             name="Radarr",
@@ -217,6 +394,9 @@ async def check_radarr(ctx: StatusContext) -> ServiceResult:
             branches=summary_branches,
             raw_data={
                 "diagnostics": branches,
+                "checks": diagnostics,
+                "all_passed": all_passed,
+                "naming_id_tokens": id_tokens_by_format,
                 "enabled_download_clients": client_names,
                 "enabled_indexers": indexer_names,
             },

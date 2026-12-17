@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from homelab_status.models import HealthStatus, StatusContext, TargetConnection
+from homelab_status.services._arr_common import collect_naming_formats, extract_naming_id_tokens
 from homelab_status.services.byparr import check_byparr
 from homelab_status.services.radarr import check_radarr
 
@@ -41,6 +42,22 @@ def _client(transport: httpx.MockTransport):
         return real(*args, **kwargs)
 
     return patch("httpx.AsyncClient", side_effect=factory)
+
+
+def test_naming_token_scan_includes_new_id_tokens_without_code_changes() -> None:
+    future_formats = collect_naming_formats({"futureSpecialEpisodeFormat": "{TvdbId} {TmdbId} {ImdbId} {NewCatalogId}"})
+    assert extract_naming_id_tokens(future_formats) == {
+        "Future Special Episode format": ["ImdbId", "NewCatalogId", "TmdbId", "TvdbId"]
+    }
+
+
+def test_collect_naming_formats_includes_all_fields_ending_in_format() -> None:
+    assert collect_naming_formats(
+        {"standardEpisodeFormat": "{Series Title}", "futureFormat": "{NewCatalogId}", "unrelated": "ignore"}
+    ) == {
+        "Standard Episode format": "{Series Title}",
+        "Future format": "{NewCatalogId}",
+    }
 
 
 @pytest.mark.anyio
@@ -119,8 +136,25 @@ async def test_radarr_checks_identity_and_movie_summary() -> None:
     assert "1 movie" in result.summary
     assert len(result.branches) == 5
     assert any("Wiring:" in branch for branch in result.branches)
-    assert any("TMDb IDs on" in branch for branch in result.branches)
+    assert any("TMDb" in branch and "Naming IDs:" in branch for branch in result.branches)
+    assert any("[bold cyan]" in branch and "Movies:" in branch for branch in result.branches)
     assert any("Movie root writable" in branch for branch in result.raw_data["diagnostics"])
+    assert result.raw_data["all_passed"] is True
+    check_names = {check["name"] for check in result.raw_data["checks"]}
+    assert {
+        "Inspection Route",
+        "Container Lifecycle",
+        "WebUI Auth & API Key",
+        "Root Folders",
+        "Hardlinks & Atomic Mount",
+        "Movie Naming Format",
+        "Naming ID Tokens",
+        "Download Clients",
+        "Synced Indexers",
+        "Jellyfin Connect",
+        "Movie Catalog",
+        "Download Queue",
+    } <= check_names
     assert "secret" not in " ".join(result.branches)
     assert ctx.exec_container.await_args.kwargs["user"] == "1000:1000"
 
