@@ -53,7 +53,12 @@ def test_naming_token_scan_includes_new_id_tokens_without_code_changes() -> None
 
 def test_collect_naming_formats_includes_all_fields_ending_in_format() -> None:
     assert collect_naming_formats(
-        {"standardEpisodeFormat": "{Series Title}", "futureFormat": "{NewCatalogId}", "unrelated": "ignore"}
+        {
+            "standardEpisodeFormat": "{Series Title}",
+            "futureFormat": "{NewCatalogId}",
+            "colonReplacementFormat": "smart",
+            "unrelated": "ignore",
+        }
     ) == {
         "Standard Episode format": "{Series Title}",
         "Future format": "{NewCatalogId}",
