@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from homelab_status.common import format_bytes
 from homelab_status.models import ContainerName, HealthStatus, ServiceResult, StatusContext
 from homelab_status.services._arr_common import authenticate_and_fetch_arr, extract_health_alerts
 
@@ -187,6 +188,21 @@ async def check_radarr(ctx: StatusContext) -> ServiceResult:
         )
         partial = bool(health_warnings) or bool(warnings) or total > 100 or different_filesystems
         status = HealthStatus.DEGRADED if broken or partial else HealthStatus.HEALTHY
+        client_names = [str(x.get("name") or x.get("implementation") or "Unknown") for x in clients]
+        indexer_names = [str(x.get("name") or "Unknown") for x in indexers]
+        wiring_parts = [", ".join(client_names) if client_names else "no enabled download clients"]
+        wiring_parts.append(f"{len(indexers)} indexer(s)")
+        wiring_parts.append("Jellyfin Connect" if jellyfin else "Jellyfin Connect missing")
+        root_summary = f"{MOVIE_ROOT} ({format_bytes(int(root.get('freeSpace', 0) or 0))} free)"
+        summary_branches = [
+            f"🎞 Movies: {len(movies)} total, {monitored} monitored, {files} files ({size / 1024**3:.2f} GiB)",
+            f"🔗 Wiring: {' • '.join(wiring_parts)}",
+            f"💾 Root: {root_summary} • hardlinks {'on' if mm.get('copyUsingHardlinks') is True else 'off'}",
+            f"📥 Queue: {len(records)} active" + (f" • {len(warnings)} warning/error" if warnings else ""),
+            "🏷 Naming: TMDb IDs on"
+            if naming.get("renameMovies") is True and has_tmdb
+            else "🏷 Naming: TMDb ID naming incomplete",
+        ]
         return ServiceResult(
             service_id="radarr",
             name="Radarr",
@@ -198,7 +214,12 @@ async def check_radarr(ctx: StatusContext) -> ServiceResult:
                 f"{len(indexers)} RSS indexers"
             ),
             version=version,
-            branches=branches,
+            branches=summary_branches,
+            raw_data={
+                "diagnostics": branches,
+                "enabled_download_clients": client_names,
+                "enabled_indexers": indexer_names,
+            },
         )
     except Exception as exc:
         msg = str(exc)

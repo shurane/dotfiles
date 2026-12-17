@@ -25,6 +25,7 @@ def run_service_command(
     no_docker: bool,
     lan_host: str | None,
     timeout: float,
+    details_key: str | None = None,
 ) -> None:
     ctx = StatusContext.build(
         lan_host=lan_host,
@@ -41,4 +42,10 @@ def run_service_command(
     console.print(f"[bold]{result.name}[/bold] [{result.status.value}] {result.summary}")
     for branch in result.branches:
         console.print(f"  {branch}")
+    if details_key:
+        details = result.raw_data.get(details_key, [])
+        if isinstance(details, list):
+            console.print("[bold]Detailed checks[/bold]")
+            for detail in details:
+                console.print(f"  {detail}")
     sys.exit(0 if result.is_healthy else 1)

@@ -582,6 +582,14 @@ def _format_prowlarr_branches(report: ProwlarrDeepReport) -> tuple[list[str], st
         if apps
         else "[bold yellow]0 apps configured[/bold yellow]"
     )
+    byparr = report.raw_data.get("byparr", {})
+    proxy_state = str(byparr.get("proxy_test", "unknown"))
+    proxy_badge = (
+        "[bold green]PASSED[/bold green]" if proxy_state == "passed" else f"[bold red]{proxy_state}[/bold red]"
+    )
+    fallback = str(byparr.get("fallback", "fallback not run"))
+    if proxy_state == "passed" and fallback == "skipped":
+        fallback = "fallback not needed"
 
     branches: list[str] = [
         (
@@ -589,12 +597,9 @@ def _format_prowlarr_branches(report: ProwlarrDeepReport) -> tuple[list[str], st
             f"enabled ({styled_names})"
         ),
         (
-            "🛡 Byparr: "
-            + str(report.raw_data.get("byparr", {}).get("proxy_test", "unknown"))
-            + " • eligible: "
-            + ", ".join(report.raw_data.get("byparr", {}).get("eligible_indexers", []))
-            + " • "
-            + str(report.raw_data.get("byparr", {}).get("fallback", "fallback not run"))
+            f"🛡 [bold cyan]Byparr[/bold cyan] proxy test: {proxy_badge} • eligible: "
+            + ", ".join(byparr.get("eligible_indexers", []))
+            + f" • {fallback}"
         ),
         f"🔗 Apps: {apps_desc}",
         (

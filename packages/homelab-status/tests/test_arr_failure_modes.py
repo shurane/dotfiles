@@ -264,7 +264,7 @@ async def test_check_prowlarr_healthy() -> None:
     assert any("Nyaa.si" in b for b in res.branches)
     assert any("Sonarr" in b and "fullSync" in b for b in res.branches)
     assert any("42" in b and "7" in b for b in res.branches)
-    assert any("Byparr: passed" in b and "Nyaa.si" in b for b in res.branches)
+    assert any("Byparr" in b and "PASSED" in b and "Nyaa.si" in b for b in res.branches)
 
 
 @pytest.mark.anyio

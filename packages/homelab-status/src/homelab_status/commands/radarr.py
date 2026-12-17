@@ -25,4 +25,5 @@ def radarr_command(
         no_docker=no_docker,
         lan_host=lan_host,
         timeout=timeout,
+        details_key="diagnostics",
     )

@@ -117,6 +117,10 @@ async def test_radarr_checks_identity_and_movie_summary() -> None:
         result = await check_radarr(ctx)
     assert result.status == HealthStatus.HEALTHY
     assert "1 movie" in result.summary
+    assert len(result.branches) == 5
+    assert any("Wiring:" in branch for branch in result.branches)
+    assert any("TMDb IDs on" in branch for branch in result.branches)
+    assert any("Movie root writable" in branch for branch in result.raw_data["diagnostics"])
     assert "secret" not in " ".join(result.branches)
     assert ctx.exec_container.await_args.kwargs["user"] == "1000:1000"
 
