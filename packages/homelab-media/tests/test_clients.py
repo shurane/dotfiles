@@ -306,14 +306,13 @@ def test_jellyfin_probe_missing_media_info(monkeypatch) -> None:
 
 
 def test_tvdb_get_season_episodes() -> None:
-    calls = 0
+    calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
+        calls.append(request.url.path)
         if request.url.path == "/v4/login":
             return httpx.Response(200, json={"data": {"token": "jwt-token"}})
-        if request.url.path == "/v4/series/376098/episodes/default":
+        if request.url.path == "/v4/series/376098/episodes/default/eng":
             assert request.headers["Authorization"] == "Bearer jwt-token"
             return httpx.Response(
                 200,
@@ -338,7 +337,7 @@ def test_tvdb_get_season_episodes() -> None:
         eps = tvdb.get_season_episodes(376098, 1)
         eps_cached = tvdb.get_season_episodes(376098, 1)
 
-    assert calls == 2  # 1 login + 1 season fetch; second call served from cache
+    assert calls == ["/v4/login", "/v4/series/376098/episodes/default/eng"]
     assert eps == eps_cached
     assert eps == {
         3: {
@@ -346,6 +345,149 @@ def test_tvdb_get_season_episodes() -> None:
             "name": "OutKast",
             "overview": "Episode 3 overview",
             "image_url": "https://artworks.thetvdb.com/ep3.jpg",
+        }
+    }
+
+
+def test_tvdb_get_season_episodes_partial_translation_backfills_from_default() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/v4/login":
+            return httpx.Response(200, json={"data": {"token": "jwt-token"}})
+        if request.url.path == "/v4/series/376098/episodes/default/eng":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "episodes": [
+                            {
+                                "seasonNumber": 0,
+                                "number": 13,
+                                "name": "English Special 13",
+                                "overview": "",
+                                "image": "https://artworks.thetvdb.com/eng13.jpg",
+                            },
+                            {
+                                "seasonNumber": 0,
+                                "number": 16,
+                                "name": "",
+                                "overview": None,
+                                "image": None,
+                            },
+                        ]
+                    },
+                    "links": {"next": None},
+                },
+            )
+        if request.url.path == "/v4/series/376098/episodes/default":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "episodes": [
+                            {
+                                "seasonNumber": 0,
+                                "number": 13,
+                                "name": "Native Special 13",
+                                "overview": "Native overview 13",
+                                "image": "https://artworks.thetvdb.com/native13.jpg",
+                            },
+                            {
+                                "seasonNumber": 0,
+                                "number": 16,
+                                "name": "Native Special 16",
+                                "overview": "Native overview 16",
+                                "image": "https://artworks.thetvdb.com/native16.jpg",
+                            },
+                            {
+                                "seasonNumber": 0,
+                                "number": 17,
+                                "name": "Native Special 17",
+                                "overview": "Native overview 17",
+                                "image": "",
+                            },
+                        ]
+                    },
+                    "links": {"next": None},
+                },
+            )
+        return httpx.Response(404)
+
+    with TvdbClient(api_key="test-key", transport=httpx.MockTransport(handler)) as tvdb:
+        eps = tvdb.get_season_episodes(376098, 0)
+
+    assert calls == [
+        "/v4/login",
+        "/v4/series/376098/episodes/default/eng",
+        "/v4/series/376098/episodes/default",
+    ]
+    assert eps == {
+        13: {
+            "episode_number": 13,
+            "name": "English Special 13",
+            "overview": "Native overview 13",
+            "image_url": "https://artworks.thetvdb.com/eng13.jpg",
+        },
+        16: {
+            "episode_number": 16,
+            "name": "Native Special 16",
+            "overview": "Native overview 16",
+            "image_url": "https://artworks.thetvdb.com/native16.jpg",
+        },
+        17: {
+            "episode_number": 17,
+            "name": "Native Special 17",
+            "overview": "Native overview 17",
+            "image_url": "",
+        },
+    }
+
+
+def test_tvdb_get_season_episodes_eng_404_falls_back_to_default() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/v4/login":
+            return httpx.Response(200, json={"data": {"token": "jwt-token"}})
+        if request.url.path == "/v4/series/376098/episodes/default/eng":
+            return httpx.Response(404)
+        if request.url.path == "/v4/series/376098/episodes/default":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "episodes": [
+                            {
+                                "seasonNumber": 1,
+                                "number": 1,
+                                "name": "Native Ep 1",
+                                "overview": "Overview 1",
+                                "image": "",
+                            }
+                        ]
+                    },
+                    "links": {"next": None},
+                },
+            )
+        return httpx.Response(404)
+
+    with TvdbClient(api_key="test-key", transport=httpx.MockTransport(handler)) as tvdb:
+        eps = tvdb.get_season_episodes(376098, 1)
+
+    assert calls == [
+        "/v4/login",
+        "/v4/series/376098/episodes/default/eng",
+        "/v4/series/376098/episodes/default",
+    ]
+    assert eps == {
+        1: {
+            "episode_number": 1,
+            "name": "Native Ep 1",
+            "overview": "Overview 1",
+            "image_url": "",
         }
     }
 

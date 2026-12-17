@@ -13,8 +13,10 @@ from homelab_status.services.jellyfin import (
     JellyfinRawData,
     _format_playback_time,
     _format_relative_time,
+    _parse_cgroup_memory_output,
     _parse_qsv_speed,
     _parse_vainfo_driver,
+    check_jellyfin,
     classify_client_route,
     decode_browser_user_agent,
     evaluate_jellyfin_report,
@@ -34,6 +36,7 @@ def _make_mock_raw(
     oom_killed: bool = False,
     mem_limit_bytes: int = 536870912,  # 512MB
     mem_usage_bytes: int = 268435456,  # 256MB
+    mem_cache_bytes: int = 0,
     render_device_code: int = 0,
     render_device_out: str = "crw-rw---- 1 root video 226, 128 /dev/dri/renderD128",
     vainfo_code: int = 0,
@@ -57,6 +60,7 @@ def _make_mock_raw(
     raw.oom_killed = oom_killed
     raw.mem_limit_bytes = mem_limit_bytes
     raw.mem_usage_bytes = mem_usage_bytes
+    raw.mem_cache_bytes = mem_cache_bytes
     raw.render_device_code = render_device_code
     raw.render_device_out = render_device_out
     raw.vainfo_code = vainfo_code
@@ -575,3 +579,125 @@ def test_connected_clients_route_and_platform_enrichment(tmp_path: Path, monkeyp
     assert dev_id_ff in cache
     assert cache[dev_id_ff]["hostname"] == "sp11"
     assert cache[dev_id_ff]["route"] == "Tailscale"
+
+
+def test_parse_cgroup_memory_output() -> None:
+    mib = 1024 * 1024
+    # cgroup v2: total=1360 MiB, file=990 MiB, shmem=20 MiB -> reclaimable=970 MiB, usage=390 MiB
+    v2_out = f"{1360 * mib}\nanon {370 * mib}\nfile {990 * mib}\nshmem {20 * mib}\n"
+    assert _parse_cgroup_memory_output(v2_out) == (390 * mib, 970 * mib)
+
+    # cgroup v1: total_cache - total_shmem
+    v1_out = f"{800 * mib}\ntotal_cache {500 * mib}\ntotal_shmem {50 * mib}\n"
+    assert _parse_cgroup_memory_output(v1_out) == (350 * mib, 450 * mib)
+
+    # Single-line output without memory.stat
+    assert _parse_cgroup_memory_output("200000000\n") == (200000000, 0)
+
+    # Invalid / empty output
+    assert _parse_cgroup_memory_output("") == (0, 0)
+    assert _parse_cgroup_memory_output("not_a_number\nfile 100\n") == (0, 0)
+
+
+def test_jellyfin_high_page_cache_does_not_warn_and_renders_cache() -> None:
+    mib = 1024 * 1024
+    limit = 1536 * mib  # 1.50 GB
+    v2_out = f"{1360 * mib}\nanon {370 * mib}\nfile {990 * mib}\nshmem {20 * mib}\n"
+    usage, cache = _parse_cgroup_memory_output(v2_out)
+
+    raw = _make_mock_raw(mem_limit_bytes=limit, mem_usage_bytes=usage, mem_cache_bytes=cache)
+    report = evaluate_jellyfin_report(raw)
+
+    assert report.memory is not None
+    assert report.memory.usage_bytes == 390 * mib
+    assert report.memory.cache_bytes == 970 * mib
+    assert report.memory.usage_percent == pytest.approx((390 / 1536) * 100.0)
+    assert report.all_passed is True
+
+    mem_check = next(c for c in report.checks if c.name == "Memory Cgroup & OOM Safety")
+    assert mem_check.passed is True
+    assert mem_check.warning is False
+    assert "(+970.0 MB cache)" in mem_check.details
+
+
+def test_jellyfin_high_anon_and_shmem_triggers_warning() -> None:
+    mib = 1024 * 1024
+    limit = 1000 * mib
+    # file=500 MiB includes shmem=480 MiB, so only 20 MiB is reclaimable; 940 MiB (94%) is non-reclaimable
+    v2_out = f"{960 * mib}\nanon {460 * mib}\nfile {500 * mib}\nshmem {480 * mib}\n"
+    usage, cache = _parse_cgroup_memory_output(v2_out)
+
+    assert usage == 940 * mib
+    assert cache == 20 * mib
+
+    raw = _make_mock_raw(mem_limit_bytes=limit, mem_usage_bytes=usage, mem_cache_bytes=cache)
+    report = evaluate_jellyfin_report(raw)
+
+    mem_check = next(c for c in report.checks if c.name == "Memory Cgroup & OOM Safety")
+    assert mem_check.passed is False
+    assert mem_check.warning is True
+    assert "94.0%" in mem_check.details
+    assert "(+20.0 MB cache)" in mem_check.details
+
+
+@pytest.mark.anyio
+async def test_check_jellyfin_renders_non_cache_memory_and_cache_note() -> None:
+    mib = 1024 * 1024
+    ctx = MagicMock(spec=StatusContext)
+    ctx.no_docker = False
+    ctx.username = "username"
+    ctx.password = "secret"
+    ctx.connection = TargetConnection("localhost", "127.0.0.1", "local", "On-Device")
+
+    c_mock = MagicMock()
+    c_mock.attrs = {
+        "State": {"Status": "running", "Health": {"Status": "healthy"}, "RestartCount": 0, "OOMKilled": False},
+        "HostConfig": {"Memory": 1536 * mib},
+    }
+
+    async def _get_c(name: str, full: bool = False) -> MagicMock:
+        return c_mock
+
+    async def _exec_c(name: str, cmd: str | list[str]) -> tuple[int, str]:
+        if "renderD128" in str(cmd) and "vainfo" not in str(cmd):
+            return 0, "crw-rw---- 1 root video 226, 128 /dev/dri/renderD128"
+        if "vainfo" in str(cmd):
+            return 0, "va_openDriver() returns 0"
+        if "ffmpeg" in str(cmd):
+            return 0, "speed=9.0x elapsed=0:00:00.1"
+        if "memory.current" in str(cmd):
+            return 0, f"{1360 * mib}\nanon {370 * mib}\nfile {990 * mib}\nshmem {20 * mib}\n"
+        if "/mnt/mango/media" in str(cmd):
+            return 0, "movies\ntv"
+        return 0, ""
+
+    ctx.get_container = _get_c
+    ctx.exec_container = _exec_c
+    ctx.get_container_version = AsyncMock(return_value="v10.10.6")
+    ctx.base_url = MagicMock(return_value="http://127.0.0.1:8096")
+    ctx.http_timeout = 5.0
+
+    mock_post = AsyncMock(
+        return_value=httpx.Response(200, json={"AccessToken": "tok"}, request=httpx.Request("POST", "http://x"))
+    )
+
+    async def _mock_get(url: str, **_kwargs: object) -> httpx.Response:
+        req = httpx.Request("GET", f"http://127.0.0.1:8096{url}")
+        if url == "/System/Info/Public":
+            return httpx.Response(200, json={"Version": "10.10.6"}, request=req)
+        if url == "/Items/Counts":
+            return httpx.Response(200, json={"MovieCount": 10, "SeriesCount": 5, "EpisodeCount": 50}, request=req)
+        if url == "/Sessions":
+            return httpx.Response(200, json=[], request=req)
+        return httpx.Response(200, json={"Items": []}, request=req)
+
+    with (
+        patch("httpx.AsyncClient.post", mock_post),
+        patch("httpx.AsyncClient.get", side_effect=_mock_get),
+    ):
+        res = await check_jellyfin(ctx)
+
+    mem_branch = next(b for b in res.branches if b.startswith("🧠 Memory Cgroup:"))
+    assert "390.0 MB / 1.50 GB (25.4%)" in mem_branch
+    assert "[dim]• +970.0 MB cache[/dim]" in mem_branch
+    assert "[bold green]" in mem_branch

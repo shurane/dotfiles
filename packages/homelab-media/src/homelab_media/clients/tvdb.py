@@ -73,25 +73,19 @@ class TvdbClient:
         self._token = token
         return token
 
-    def get_season_episodes(self, tvdb_id: int, season_num: int) -> dict[int, dict[str, Any]]:
-        """Return `{episode_number: episode_dict}` for a TVDB series season."""
-        if not self.is_configured or not tvdb_id:
-            return {}
-        cache_key = (tvdb_id, season_num)
-        with self._lock:
-            if cache_key in self._season_cache:
-                return self._season_cache[cache_key]
-            client = self._get_client()
-            token = self._login(client)
-        if not token:
-            return {}
-
-        headers = {"Authorization": f"Bearer {token}"}
+    @staticmethod
+    def _fetch_season_from_endpoint(
+        client: httpx.Client,
+        headers: dict[str, str],
+        endpoint: str,
+        season_num: int,
+    ) -> dict[int, dict[str, Any]]:
+        """Paginate a TVDB series episodes endpoint and filter to `season_num`."""
         episodes: dict[int, dict[str, Any]] = {}
         page = 0
         while True:
             resp = client.get(
-                f"/series/{tvdb_id}/episodes/default",
+                endpoint,
                 headers=headers,
                 params={"season": season_num, "page": page},
             )
@@ -114,6 +108,36 @@ class TvdbClient:
             if not (payload.get("links") or {}).get("next"):
                 break
             page += 1
+        return episodes
+
+    def get_season_episodes(self, tvdb_id: int, season_num: int) -> dict[int, dict[str, Any]]:
+        """Return `{episode_number: episode_dict}` for a TVDB series season."""
+        if not self.is_configured or not tvdb_id:
+            return {}
+        cache_key = (tvdb_id, season_num)
+        with self._lock:
+            if cache_key in self._season_cache:
+                return self._season_cache[cache_key]
+            client = self._get_client()
+            token = self._login(client)
+        if not token:
+            return {}
+
+        headers = {"Authorization": f"Bearer {token}"}
+        episodes = self._fetch_season_from_endpoint(
+            client, headers, f"/series/{tvdb_id}/episodes/default/eng", season_num
+        )
+        if not episodes or any(not ep["name"] for ep in episodes.values()):
+            default_episodes = self._fetch_season_from_endpoint(
+                client, headers, f"/series/{tvdb_id}/episodes/default", season_num
+            )
+            for ep_num, fallback_ep in default_episodes.items():
+                if ep_num not in episodes:
+                    episodes[ep_num] = fallback_ep
+                else:
+                    for field in ("name", "overview", "image_url"):
+                        if not episodes[ep_num][field]:
+                            episodes[ep_num][field] = fallback_ep[field]
 
         with self._lock:
             self._season_cache[cache_key] = episodes

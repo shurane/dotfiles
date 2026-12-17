@@ -209,6 +209,7 @@ class JellyfinMemoryInfo:
     limit_bytes: int
     oom_killed: bool
     restart_count: int
+    cache_bytes: int = 0
 
     @property
     def usage_percent(self) -> float:
@@ -226,6 +227,7 @@ class JellyfinRawData:
     oom_killed: bool = False
     mem_limit_bytes: int = 0
     mem_usage_bytes: int = 0
+    mem_cache_bytes: int = 0
     render_device_code: int = -1
     render_device_out: str = ""
     vainfo_code: int = -1
@@ -311,6 +313,32 @@ def _parse_vainfo_driver(output: str) -> str:
     return "VA-API driver"
 
 
+def _parse_cgroup_memory_output(out: str) -> tuple[int, int]:
+    """Parse cgroup memory usage and memory.stat into (non_cache_usage_bytes, reclaimable_cache_bytes)."""
+    lines = out.strip().splitlines()
+    if not lines or not lines[0].strip().isdigit():
+        return (0, 0)
+
+    total_current = int(lines[0].strip())
+    stats: dict[str, int] = {}
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            stats[parts[0]] = int(parts[1])
+
+    if "file" in stats:
+        reclaimable = max(0, stats["file"] - stats.get("shmem", 0))
+    elif "total_cache" in stats or "cache" in stats:
+        cache_val = stats.get("total_cache", stats.get("cache", 0))
+        shmem_val = stats.get("total_shmem", stats.get("shmem", 0))
+        reclaimable = max(0, cache_val - shmem_val)
+    else:
+        reclaimable = 0
+
+    reclaimable = min(total_current, reclaimable)
+    return (total_current - reclaimable, reclaimable)
+
+
 async def _gather_jellyfin_raw_data(ctx: StatusContext) -> JellyfinRawData:
     """Concurrently collect Docker metadata, GPU node status, QSV test, media mount, and HTTP API."""
     raw = JellyfinRawData(username=ctx.username)
@@ -335,16 +363,21 @@ async def _gather_jellyfin_raw_data(ctx: StatusContext) -> JellyfinRawData:
     async def _fetch_live_memory() -> None:
         if ctx.no_docker or not raw.container_found:
             return
-        code, out = await ctx.exec_container(container_name, "cat /sys/fs/cgroup/memory.current")
-        if code == 0 and out.strip().isdigit():
-            raw.mem_usage_bytes = int(out.strip())
+        code, out = await ctx.exec_container(
+            container_name,
+            "cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.stat",
+        )
+        lines = out.strip().splitlines()
+        if code == 0 and lines and lines[0].strip().isdigit():
+            raw.mem_usage_bytes, raw.mem_cache_bytes = _parse_cgroup_memory_output(out)
         else:
             # Fallback to cgroup v1
             c1_code, c1_out = await ctx.exec_container(
-                container_name, "cat /sys/fs/cgroup/memory/memory.usage_in_bytes"
+                container_name,
+                "cat /sys/fs/cgroup/memory/memory.usage_in_bytes /sys/fs/cgroup/memory/memory.stat",
             )
-            if c1_code == 0 and c1_out.strip().isdigit():
-                raw.mem_usage_bytes = int(c1_out.strip())
+            if c1_code == 0:
+                raw.mem_usage_bytes, raw.mem_cache_bytes = _parse_cgroup_memory_output(c1_out)
 
     async def _probe_gpu() -> None:
         if ctx.no_docker or not raw.container_found:
@@ -524,8 +557,11 @@ def evaluate_jellyfin_report(
         limit_bytes=raw.mem_limit_bytes,
         oom_killed=raw.oom_killed,
         restart_count=raw.restart_count,
+        cache_bytes=raw.mem_cache_bytes,
     )
     report.memory = mem_info
+
+    cache_note = f" (+{format_bytes(mem_info.cache_bytes)} cache)" if mem_info.cache_bytes > 0 else ""
 
     if raw.oom_killed:
         report.checks.append(
@@ -537,29 +573,25 @@ def evaluate_jellyfin_report(
         )
     elif raw.restart_count > 0:
         pct = f" ({mem_info.usage_percent:.1f}%)" if raw.mem_limit_bytes > 0 else ""
+        usage_str = f"{format_bytes(raw.mem_usage_bytes)} / {format_bytes(raw.mem_limit_bytes)}"
         report.checks.append(
             JellyfinCheckItem(
                 name="Memory Cgroup & OOM Safety",
                 passed=True,
                 warning=True,
-                details=(
-                    f"Usage: {format_bytes(raw.mem_usage_bytes)} / {format_bytes(raw.mem_limit_bytes)}{pct} "
-                    f"• {raw.restart_count} container restarts detected"
-                ),
+                details=f"Usage: {usage_str}{pct}{cache_note} • {raw.restart_count} container restarts detected",
             )
         )
     elif raw.mem_limit_bytes > 0:
         pct = f" ({mem_info.usage_percent:.1f}%)"
+        usage_str = f"{format_bytes(raw.mem_usage_bytes)} / {format_bytes(raw.mem_limit_bytes)}"
         is_warn = mem_info.usage_percent > 90.0
         report.checks.append(
             JellyfinCheckItem(
                 name="Memory Cgroup & OOM Safety",
                 passed=not is_warn,
                 warning=is_warn,
-                details=(
-                    f"Usage: {format_bytes(raw.mem_usage_bytes)} / {format_bytes(raw.mem_limit_bytes)}{pct} "
-                    "• 0 OOM kills • 0 restarts"
-                ),
+                details=f"Usage: {usage_str}{pct}{cache_note} • 0 OOM kills • 0 restarts",
             )
         )
     else:
@@ -1051,11 +1083,17 @@ def render_jellyfin_deep_report(report: JellyfinDeepReport, console: Console) ->
     if report.all_passed:
         mem_str = ""
         if report.memory and report.memory.limit_bytes > 0:
+            cache_str = (
+                f" [dim](+{format_bytes(report.memory.cache_bytes)} cache)[/dim]"
+                if report.memory.cache_bytes > 0
+                else ""
+            )
             mem_str = (
                 f"\n• [bold]Memory Cgroup:[/bold] [bold cyan]{format_bytes(report.memory.usage_bytes)}[/bold cyan] / "
                 f"[bold cyan]{format_bytes(report.memory.limit_bytes)}[/bold cyan] "
-                f"([bold cyan]{report.memory.usage_percent:.1f}%[/bold cyan]) "
-                f"[dim]• [bold cyan]512MiB[/bold cyan] enforced • [bold cyan]0[/bold cyan] OOM kills[/dim]"
+                f"([bold cyan]{report.memory.usage_percent:.1f}%[/bold cyan]){cache_str} "
+                f"[dim]• [bold cyan]{format_bytes(report.memory.limit_bytes)}[/bold cyan] enforced "
+                f"• [bold cyan]0[/bold cyan] OOM kills[/dim]"
             )
 
         qsv_str = f"QSV [bold cyan]{report.qsv_speed}[/bold cyan]" if report.qsv_speed else "Active"
@@ -1182,9 +1220,10 @@ async def check_jellyfin(ctx: StatusContext) -> ServiceResult:
         if report.memory and report.memory.limit_bytes > 0:
             mem = report.memory
             pct_color = "red" if mem.usage_percent > 90 else "green"
+            cache_str = f" [dim]• +{format_bytes(mem.cache_bytes)} cache[/dim]" if mem.cache_bytes > 0 else ""
             branches.append(
                 f"🧠 Memory Cgroup: [bold {pct_color}]{format_bytes(mem.usage_bytes)} / "
-                f"{format_bytes(mem.limit_bytes)} ({mem.usage_percent:.1f}%)[/bold {pct_color}]"
+                f"{format_bytes(mem.limit_bytes)} ({mem.usage_percent:.1f}%)[/bold {pct_color}]{cache_str}"
             )
 
         # Active playback branch
