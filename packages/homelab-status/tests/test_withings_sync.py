@@ -72,6 +72,8 @@ def test_run_metrics_require_run_id_and_outcome_and_ignore_old_runs() -> None:
 
 
 def test_service_includes_counts_and_reason() -> None:
+    now = Instant.now()
+    recent_success = (now - hours(1)).format_iso()
     ctx = SimpleNamespace(
         get_container=AsyncMock(
             return_value=SimpleNamespace(
@@ -83,7 +85,7 @@ def test_service_includes_counts_and_reason() -> None:
         ),
         get_container_logs=AsyncMock(
             return_value=(
-                'time="2026-12-03T12:00:00Z" msg="job succeeded" job.schedule="0 12 * * *"\n'
+                f'time="{recent_success}" msg="job succeeded" job.schedule="0 12 * * *"\n'
                 "HOMELAB_WITHINGS_METRICS fetched_groups=4 prepared_events=3 "
                 "delivered_garmin_events=3 delivered_trainerroad_events=1"
             )
