@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import httpx
@@ -102,6 +103,45 @@ def _apply_episode_metadata(
     except (httpx.HTTPError, ValueError):
         return False
     return True
+
+
+def _first_source_streams(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return MediaStreams from the first MediaSource entry, if present."""
+    return list(sources[0].get("MediaStreams") or []) if sources else []
+
+
+def _collect_unpopulated_episodes(items: list[dict[str, Any]]) -> dict[str, int]:
+    """Return `{series_name: count}` for episodes with raw `SxxEyy` names or missing numbers."""
+    counts: dict[str, int] = {}
+    for item in items:
+        if item.get("Type") != "Episode":
+            continue
+        name = str(item.get("Name") or "")
+        missing_nums = (
+            not isinstance(item.get("ParentIndexNumber"), int)
+            or not isinstance(item.get("IndexNumber"), int)
+            or not item.get("SeriesId")
+        )
+        if _RAW_EP_NAME_RE.match(name) or missing_nums:
+            series = str(item.get("SeriesName") or item.get("SeriesId") or "Unknown")
+            counts[series] = counts.get(series, 0) + 1
+    return counts
+
+
+def _unprobed_item_label(item: dict[str, Any]) -> str:
+    """Format a human-readable grouping label for an unprobed Episode or Movie."""
+    if item.get("Type") == "Episode":
+        return str(item.get("SeriesName") or item.get("SeriesId") or "Unknown")
+    name = str(item.get("Name") or item.get("Id") or "Unknown")
+    return f"{name} ({year})" if (year := item.get("ProductionYear")) else name
+
+
+@dataclass(frozen=True, slots=True)
+class JellyfinLibraryAudit:
+    """Summary of Jellyfin episode metadata gaps and 0-MediaStreams items."""
+
+    unpopulated_episodes: dict[str, int]
+    unprobed_items: dict[str, int]
 
 
 class JellyfinClient:
@@ -289,16 +329,21 @@ class JellyfinClient:
         """Trigger PlaybackInfo on Movie/Episode items lacking video stream metadata."""
         probed = 0
         for item in items:
-            sources = item.get("MediaSources") or []
-            streams = sources[0].get("MediaStreams") or [] if sources else []
+            streams = _first_source_streams(item.get("MediaSources") or [])
             video = next((s for s in streams if s.get("Type") == "Video"), None)
             if video and video.get("Width"):
                 continue
             if item_id := item.get("Id"):
                 try:
-                    if client.post(f"/Items/{item_id}/PlaybackInfo").is_success:
+                    resp = client.post(f"/Items/{item_id}/PlaybackInfo")
+                    if not resp.is_success:
+                        continue
+                    payload = resp.json()
+                    resp_sources = (payload.get("MediaSources") or []) if isinstance(payload, dict) else []
+                    resp_streams = _first_source_streams(resp_sources)
+                    if any(s.get("Type") == "Video" for s in resp_streams):
                         probed += 1
-                except httpx.HTTPError:
+                except (httpx.HTTPError, ValueError):
                     continue
         return probed
 
@@ -353,11 +398,12 @@ class JellyfinClient:
         """Return `{series_name: count}` for Jellyfin episodes with raw `SxxEyy` names or missing numbers."""
         if not self.api_key:
             return {}
+        audit_timeout = _APPLY_TIMEOUT if self.timeout is DEFAULT_HTTP_TIMEOUT else self.timeout
         try:
             with httpx.Client(
                 base_url=self.base_url,
                 headers=self._headers(),
-                timeout=self.timeout,
+                timeout=audit_timeout,
                 verify=get_ssl_context(),
             ) as client:
                 resp = client.get(
@@ -374,20 +420,45 @@ class JellyfinClient:
         except (httpx.HTTPError, ValueError):
             return {}
 
-        counts: dict[str, int] = {}
+        return _collect_unpopulated_episodes(items)
+
+    def audit_library_issues(self) -> JellyfinLibraryAudit:
+        """Audit Jellyfin for unpopulated episodes and unprobed items in a single `/Items` query."""
+        if not self.api_key:
+            return JellyfinLibraryAudit({}, {})
+
+        audit_timeout = _APPLY_TIMEOUT if self.timeout is DEFAULT_HTTP_TIMEOUT else self.timeout
+        try:
+            with httpx.Client(
+                base_url=self.base_url,
+                headers=self._headers(),
+                timeout=audit_timeout,
+                verify=get_ssl_context(),
+            ) as client:
+                resp = client.get(
+                    "/Items",
+                    params={
+                        "Recursive": "true",
+                        "IncludeItemTypes": "Episode,Movie",
+                        "Fields": "MediaStreams",
+                        "EnableImages": "false",
+                        "EnableUserData": "false",
+                    },
+                )
+                resp.raise_for_status()
+                items: list[dict[str, Any]] = resp.json().get("Items", [])
+        except (httpx.HTTPError, ValueError):
+            return JellyfinLibraryAudit({}, {})
+
+        unpopulated = _collect_unpopulated_episodes(items)
+        unprobed: dict[str, int] = {}
         for item in items:
-            if item.get("Type") != "Episode":
+            if item.get("Type") not in ("Episode", "Movie"):
                 continue
-            name = str(item.get("Name") or "")
-            missing_nums = (
-                not isinstance(item.get("ParentIndexNumber"), int)
-                or not isinstance(item.get("IndexNumber"), int)
-                or not item.get("SeriesId")
-            )
-            if _RAW_EP_NAME_RE.match(name) or missing_nums:
-                series = str(item.get("SeriesName") or item.get("SeriesId") or "Unknown")
-                counts[series] = counts.get(series, 0) + 1
-        return counts
+            if not item.get("MediaStreams") or not item.get("RunTimeTicks"):
+                label = _unprobed_item_label(item)
+                unprobed[label] = unprobed.get(label, 0) + 1
+        return JellyfinLibraryAudit(unpopulated_episodes=unpopulated, unprobed_items=unprobed)
 
     def reconcile_library(
         self, *, tmdb_client: TmdbClient | None = None, tvdb_client: TvdbClient | None = None

@@ -11,6 +11,7 @@ import pytest
 import typer
 from conftest import make_test_config as _setup_dirs
 from homelab_media import cli
+from homelab_media.clients.jellyfin import JellyfinLibraryAudit
 from homelab_media.config import MediaConfig
 from homelab_media.models import ActionType, CandidateOption, GapReport, MediaKind, ReviewItem, SyncAction
 from homelab_media.remote import SSH_BASE_OPTS, dispatch_remote
@@ -205,3 +206,33 @@ def test_resolve_review_specs_rejects_invalid_specs_and_unknown_ids(tmp_path: Pa
         with pytest.raises(typer.Exit) as exc_info:
             cli._resolve_review_specs(bad_spec, report, cfg)
         assert exc_info.value.exit_code == 2
+
+
+def test_cli_plan_reports_jellyfin_unprobed_human_and_json(tmp_path: Path, monkeypatch) -> None:
+    cfg = _setup_dirs(tmp_path)
+    cfg.jellyfin_api_key = "secret-jf-key"
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    monkeypatch.setattr("homelab_media.config.os.path.ismount", lambda _path: True)
+    monkeypatch.setattr(cli, "scan_media_gaps", lambda *_a, **_kw: GapReport())
+    monkeypatch.setattr(
+        cli.JellyfinClient,
+        "audit_library_issues",
+        lambda _self: JellyfinLibraryAudit(
+            unpopulated_episodes={"Raw Show": 2},
+            unprobed_items={"Zebra Movie (2024)": 1, "Broken Show": 3},
+        ),
+    )
+
+    res_json = runner.invoke(cli.app, ["plan", "--json"])
+    assert res_json.exit_code == 0
+    payload = json.loads(res_json.stdout)
+    assert payload["jellyfin_unprobed"] == {"Broken Show": 3, "Zebra Movie (2024)": 1}
+
+    res_human = runner.invoke(cli.app, ["plan"])
+    assert res_human.exit_code == 0
+    normalized = " ".join(res_human.stdout.split())
+    assert "Jellyfin: 2 episode(s) missing metadata (Raw Show (2));" in normalized
+    assert (
+        "Jellyfin: 4 file(s) with 0 media streams (Broken Show (3), Zebra Movie (2024) (1)); "
+        "run `media refresh` or inspect source headers"
+    ) in normalized

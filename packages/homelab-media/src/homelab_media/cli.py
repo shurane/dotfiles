@@ -11,7 +11,7 @@ from pathlib import Path
 import typer
 from rich.console import Console
 
-from homelab_media.clients.jellyfin import JellyfinClient
+from homelab_media.clients.jellyfin import JellyfinClient, JellyfinLibraryAudit
 from homelab_media.config import MediaConfig, is_local_target, load_config
 from homelab_media.models import ActionType, GapReport, MediaKind, SyncAction
 from homelab_media.parser import resolve_target_with_folder
@@ -152,29 +152,36 @@ def plan(
     config = load_config()
     _maybe_dispatch_remote(config)
 
-    if json_output:
-        report = scan_media_gaps(config, use_qbittorrent=not offline)
-        typer.echo(report.model_dump_json(indent=2))
-        return
-
     check_jf = not offline and bool(config.jellyfin_api_key)
     if check_jf:
         jf = JellyfinClient(config.jellyfin_url, config.jellyfin_api_key)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            jf_future = pool.submit(jf.find_unpopulated_episodes)
+            jf_future = pool.submit(jf.audit_library_issues)
             report = scan_media_gaps(config, use_qbittorrent=not offline)
-            unpopulated = jf_future.result()
+            audit = jf_future.result()
+        report.jellyfin_unprobed = dict(sorted(audit.unprobed_items.items()))
     else:
         report = scan_media_gaps(config, use_qbittorrent=not offline)
-        unpopulated = {}
+        audit = JellyfinLibraryAudit({}, {})
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+        return
 
     render_gap_report(report, console=console, verbose=verbose)
-    if unpopulated:
-        total = sum(unpopulated.values())
-        shows = ", ".join(f"{name} ({cnt})" for name, cnt in sorted(unpopulated.items()))
+    if audit.unpopulated_episodes:
+        total = sum(audit.unpopulated_episodes.values())
+        shows = ", ".join(f"{name} ({cnt})" for name, cnt in sorted(audit.unpopulated_episodes.items()))
         console.print(
             f"[yellow]Jellyfin: {total} episode(s) missing metadata ({shows}); "
             "run `media refresh --tmdb-fill`[/yellow]"
+        )
+    if audit.unprobed_items:
+        total_unprobed = sum(audit.unprobed_items.values())
+        titles = ", ".join(f"{name} ({cnt})" for name, cnt in sorted(audit.unprobed_items.items()))
+        console.print(
+            f"[yellow]Jellyfin: {total_unprobed} file(s) with 0 media streams ({titles}); "
+            "run `media refresh` or inspect source headers[/yellow]"
         )
 
 

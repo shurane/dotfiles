@@ -7,7 +7,7 @@ import threading
 import time
 
 import httpx
-from homelab_media.clients.jellyfin import JellyfinClient
+from homelab_media.clients.jellyfin import JellyfinClient, JellyfinLibraryAudit
 from homelab_media.clients.qbittorrent import QBittorrentClient
 from homelab_media.clients.tmdb import TmdbClient
 from homelab_media.clients.tvdb import TvdbClient
@@ -277,13 +277,20 @@ def test_jellyfin_probe_missing_media_info(monkeypatch) -> None:
                             "Id": "ok-1",
                             "MediaSources": [{"MediaStreams": [{"Type": "Video", "Width": 1920}]}],
                         },
-                        {"Id": "missing-1", "MediaSources": [{"MediaStreams": []}]},
+                        {"Id": "missing-valid", "MediaSources": [{"MediaStreams": []}]},
+                        {"Id": "missing-corrupt", "MediaSources": [{"MediaStreams": []}]},
                     ]
                 },
             )
-        if request.url.path == "/Items/missing-1/PlaybackInfo":
-            probed_ids.append("missing-1")
-            return httpx.Response(200, json={})
+        if request.url.path == "/Items/missing-valid/PlaybackInfo":
+            probed_ids.append("missing-valid")
+            return httpx.Response(
+                200,
+                json={"MediaSources": [{"MediaStreams": [{"Type": "Video", "Width": 1920}]}]},
+            )
+        if request.url.path == "/Items/missing-corrupt/PlaybackInfo":
+            probed_ids.append("missing-corrupt")
+            return httpx.Response(200, json={"MediaSources": [{"MediaStreams": []}]})
         return httpx.Response(404)
 
     orig_client = httpx.Client
@@ -295,7 +302,7 @@ def test_jellyfin_probe_missing_media_info(monkeypatch) -> None:
     jf = JellyfinClient("https://jf.local", "secret-token")
     _updated, probed = jf.reconcile_library()
     assert probed == 1
-    assert probed_ids == ["missing-1"]
+    assert probed_ids == ["missing-valid", "missing-corrupt"]
 
 
 def test_tvdb_get_season_episodes() -> None:
@@ -537,3 +544,103 @@ def test_jellyfin_find_unpopulated_episodes_uses_slim_query(monkeypatch) -> None
             "EnableUserData": "false",
         }
     ]
+
+
+def test_jellyfin_audit_library_issues_single_query(monkeypatch) -> None:
+    assert JellyfinClient("https://jf.local", "").audit_library_issues() == JellyfinLibraryAudit({}, {})
+
+    seen_params: list[dict[str, str]] = []
+    items = [
+        {
+            "Id": "ep-ok",
+            "Type": "Episode",
+            "Name": "Pilot",
+            "SeriesId": "s1",
+            "SeriesName": "Good Show",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 1,
+            "RunTimeTicks": 123456,
+            "MediaStreams": [{"Type": "Video", "Width": 1920}],
+        },
+        {
+            "Id": "ep-no-runtime",
+            "Type": "Episode",
+            "Name": "S01E02",
+            "SeriesId": "s2",
+            "SeriesName": "Zero Runtime Show",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 2,
+            "RunTimeTicks": 0,
+            "MediaStreams": [{"Type": "Video", "Width": 1920}],
+        },
+        {
+            "Id": "ep-no-streams",
+            "Type": "Episode",
+            "Name": "Broken Ep",
+            "SeriesId": "s3",
+            "SeriesName": "No Streams Show",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 1,
+            "RunTimeTicks": 654321,
+            "MediaStreams": [],
+        },
+        {
+            "Id": "mov-broken-year",
+            "Type": "Movie",
+            "Name": "Broken Film",
+            "ProductionYear": 2025,
+            "RunTimeTicks": 500000,
+            "MediaStreams": [],
+        },
+        {
+            "Id": "mov-broken-noyear",
+            "Type": "Movie",
+            "Name": "No Year Film",
+            "RunTimeTicks": None,
+            "MediaStreams": [{"Type": "Video"}],
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_params.append(dict(request.url.params))
+        return httpx.Response(200, json={"Items": items})
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    audit = JellyfinClient("https://jf.local", "secret-token").audit_library_issues()
+    assert audit.unpopulated_episodes == {"Zero Runtime Show": 1}
+    assert audit.unprobed_items == {
+        "Zero Runtime Show": 1,
+        "No Streams Show": 1,
+        "Broken Film (2025)": 1,
+        "No Year Film": 1,
+    }
+    assert seen_params == [
+        {
+            "Recursive": "true",
+            "IncludeItemTypes": "Episode,Movie",
+            "Fields": "MediaStreams",
+            "EnableImages": "false",
+            "EnableUserData": "false",
+        }
+    ]
+
+
+def test_jellyfin_audit_library_issues_handles_http_error(monkeypatch) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    audit = JellyfinClient("https://jf.local", "secret-token").audit_library_issues()
+    assert audit == JellyfinLibraryAudit({}, {})

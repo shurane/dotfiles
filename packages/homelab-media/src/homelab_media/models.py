@@ -121,3 +121,4 @@ class GapReport(BaseModel):
     qbittorrent_online: bool = True
     scan_duration_ms: float = 0.0
     generated_at: str = ""
+    jellyfin_unprobed: dict[str, int] = Field(default_factory=dict)
