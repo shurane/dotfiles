@@ -194,6 +194,7 @@ class TestBootstrapArr(unittest.TestCase):
         ]
         transport = httpx.MockTransport(server.handle)
         dry = run_reconciliation(cfg, dry_run=True, transport=transport)
+        assert any(s.name == "Sonarr Episode Naming" and s.changed for s in dry)
         assert any(s.name == "Radarr Movie Naming" and s.changed for s in dry)
         assert "tmdbid-123" in next(s.summary for s in dry if s.name == "Radarr Movie Naming")
         assert any(s.name == "Radarr RSS Sync" and s.changed for s in dry)
@@ -201,6 +202,10 @@ class TestBootstrapArr(unittest.TestCase):
         assert server.writes == 0 and server.test_calls == 0 and server.commands == []
 
         applied = run_reconciliation(cfg, dry_run=False, transport=transport)
+        sonarr_naming = server.configs["sonarr"]["/api/v3/config/naming"]
+        assert sonarr_naming["seriesFolderFormat"] == "{Series TitleYear} [tvdbid-{TvdbId}]"
+        assert sonarr_naming["seasonFolderFormat"] == "Season {season:00}"
+        assert next(s for s in applied if s.name == "Sonarr Episode Naming").changed
         assert server.commands == []
         assert server.lists["radarr"]["/api/v3/rootfolder"][0]["path"] == cfg.movie_root_folder
         assert server.lists["radarr"]["/api/v3/downloadclient"][0]["fields"][-1]["value"] == "radarr"

@@ -522,11 +522,14 @@ def reconcile_sonarr_naming(client: _ApiClient, *, dry_run: bool) -> StepResult:
         endpoint="/api/v3/config/naming",
         desired={
             "renameEpisodes": True,
-            "seriesFolderFormat": "{Series TitleYear}",
+            "seriesFolderFormat": "{Series TitleYear} [tvdbid-{TvdbId}]",
             "seasonFolderFormat": "Season {season:00}",
             "specialsFolderFormat": "Season 00",
         },
-        ok_summary="Standard episode format active with '{Series TitleYear}/Season {season:00}' (Specials='Season 00')",
+        ok_summary=(
+            "TVDB-ID series folders active with "
+            "'{Series TitleYear} [tvdbid-{TvdbId}]/Season {season:00}' (Specials='Season 00')"
+        ),
     )
     return _reconcile_config(client, spec, dry_run=dry_run)
 
