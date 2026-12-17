@@ -84,7 +84,7 @@ def collect_naming_formats(config: dict[str, Any], labels: dict[str, str] | None
     known_labels = labels or {}
     formats: dict[str, str] = {}
     for key, value in config.items():
-        if key == "colonReplacementFormat":
+        if key.casefold().endswith("colonreplacementformat"):
             continue
         if key.endswith("Format") and isinstance(value, str):
             name = known_labels.get(key)

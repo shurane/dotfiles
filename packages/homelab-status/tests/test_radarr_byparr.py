@@ -57,6 +57,7 @@ def test_collect_naming_formats_includes_all_fields_ending_in_format() -> None:
             "standardEpisodeFormat": "{Series Title}",
             "futureFormat": "{NewCatalogId}",
             "colonReplacementFormat": "smart",
+            "customColonReplacementFormat": "smart",
             "unrelated": "ignore",
         }
     ) == {
