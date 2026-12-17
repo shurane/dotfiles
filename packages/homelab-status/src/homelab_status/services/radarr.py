@@ -6,12 +6,9 @@ import time
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
-from rich.panel import Panel
-
 from homelab_status.common import (
     format_bytes,
     format_connection_badge,
-    format_route_line,
     render_command_header,
 )
 from homelab_status.models import ContainerName, HealthStatus, ServiceResult, StatusContext
@@ -28,6 +25,7 @@ from homelab_status.services._arr_common import (
     extract_naming_id_tokens,
     format_arr_naming_id_branch,
     render_arr_checks_table,
+    render_arr_verdict,
 )
 
 if TYPE_CHECKING:
@@ -62,27 +60,27 @@ def render_radarr_deep_report(result: ServiceResult, connection: TargetConnectio
     checks = result.raw_data.get("checks", [])
     check_items = [ArrCheckItem(**item) for item in checks]
     render_arr_checks_table("🎞 Radarr Service, Storage & Wiring Status", check_items, console)
-    route_line = format_route_line(connection)
-    if result.raw_data.get("all_passed", False):
-        verdict = Panel(
-            "[bold green]✔ RADARR MOVIE STORAGE, NAMING & WIRING CHECKS PASSED[/bold green]\n\n"
-            f"{route_line}"
-            f"• [bold]Catalog:[/bold] {result.summary}\n"
-            "• [bold]Details:[/bold] Root access, runtime permissions, hardlinks, indexers, and Jellyfin Connect "
-            "are listed above.",
-            title="[bold green]Status: HEALTHY & WIRED[/bold green]",
-            border_style="green",
-        )
-    else:
-        failed = sum(1 for item in checks if not item.get("passed") and not item.get("warning"))
-        verdict = Panel(
-            f"[bold red]✖ {failed} CRITICAL CHECK(S) FAILED[/bold red]\n\n"
-            f"{route_line}Review the table above for identity/authentication, root access, storage, or wiring issues.",
-            title="[bold red]Status: DEGRADED / UNHEALTHY[/bold red]",
-            border_style="red",
-        )
-    console.print(verdict)
-    console.print()
+    checks_by_name = {item.name: item for item in check_items}
+    root_details = checks_by_name.get("Root Folders")
+    hardlinks = checks_by_name.get("Hardlinks & Atomic Mount")
+    catalog = checks_by_name.get("Movie Catalog")
+    jellyfin = checks_by_name.get("Jellyfin Connect")
+    render_arr_verdict(
+        console,
+        service_label="Radarr",
+        connection=connection,
+        all_passed=bool(result.raw_data.get("all_passed", False)),
+        checks=check_items,
+        catalog_label="Movie Catalog",
+        catalog_details=catalog.details if catalog else result.summary,
+        root_folders=(root_details.details.removeprefix("Accessible: ") if root_details else "unknown"),
+        hardlinks_enabled=hardlinks is not None and hardlinks.passed,
+        download_clients=result.raw_data.get("enabled_download_clients", []),
+        indexers=result.raw_data.get("enabled_indexers", []),
+        jellyfin_enabled=jellyfin is not None and jellyfin.passed,
+        queue_total=int(result.raw_data.get("queue_total", 0)),
+        queue_warnings=int(result.raw_data.get("queue_warnings", 0)),
+    )
 
 
 def _field(item: dict[str, Any], name: str) -> Any:
@@ -399,6 +397,8 @@ async def check_radarr(ctx: StatusContext) -> ServiceResult:
                 "naming_id_tokens": id_tokens_by_format,
                 "enabled_download_clients": client_names,
                 "enabled_indexers": indexer_names,
+                "queue_total": total,
+                "queue_warnings": len(warnings),
             },
         )
     except Exception as exc:

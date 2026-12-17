@@ -7,9 +7,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import anyio
-from rich.panel import Panel
 
-from homelab_status.common import format_bytes, format_connection_badge, format_route_line, render_command_header
+from homelab_status.common import format_bytes, format_connection_badge, render_command_header
 from homelab_status.models import ContainerName, HealthStatus, ServiceResult, StatusContext, TargetConnection
 from homelab_status.services._arr_common import (
     ArrCheckItem,
@@ -28,6 +27,7 @@ from homelab_status.services._arr_common import (
     format_arr_naming_id_branch,
     format_arr_version,
     render_arr_checks_table,
+    render_arr_verdict,
 )
 
 if TYPE_CHECKING:
@@ -583,48 +583,29 @@ def render_sonarr_deep_report(report: SonarrDeepReport, console: Console) -> Non
 
     render_arr_checks_table("📺 Sonarr Service, Hardlinks & Wiring Status", report.checks, console)
 
-    route_line = format_route_line(report.connection)
     cat = report.catalog
     wiring = report.wiring
     q = report.queue
-
-    if report.all_passed:
-        rf_str = ", ".join(rf.path for rf in report.root_folders) or "none"
-        clients_str = ", ".join(wiring.enabled_download_clients) or "none"
-        idx_str = ", ".join(wiring.enabled_indexers) or "none"
-        jf_str = (
-            "enabled (updateLibrary)" if wiring.jellyfin_connected and wiring.jellyfin_updates_library else "inactive"
-        )
-        hl_str = "enabled" if wiring.copy_using_hardlinks else "disabled"
-
-        verdict = Panel(
-            "[bold green]✔ ALL SONARR STORAGE, HARDLINK & WIRING CHECKS PASSED[/bold green]\n\n"
-            f"{route_line}"
-            f"• [bold]Series Catalog:[/bold] [bold cyan]{cat.monitored_series:,}[/bold cyan]/"
-            f"[bold cyan]{cat.total_series:,}[/bold cyan] monitored • "
-            f"[bold cyan]{cat.episode_files:,}[/bold cyan] episodes "
-            f"[dim]({format_bytes(cat.size_on_disk_bytes)})[/dim]\n"
-            f"• [bold]Root & Hardlinks:[/bold] [bold magenta]{rf_str}[/bold magenta] "
-            f"[dim](copyUsingHardlinks: [bold cyan]{hl_str}[/bold cyan])[/dim]\n"
-            f"• [bold]Wiring:[/bold] Client=[bold cyan]{clients_str}[/bold cyan] • "
-            f"Indexers=[bold cyan]{idx_str}[/bold cyan] • Jellyfin=[bold cyan]{jf_str}[/bold cyan]\n"
-            f"• [bold]Queue:[/bold] [bold cyan]{q.total_records}[/bold cyan] active "
-            f"[dim]({q.warning_or_error_count} warnings/errors)[/dim]",
-            title="[bold green]Status: HEALTHY & WIRED[/bold green]",
-            border_style="green",
-        )
-    else:
-        failed = sum(1 for c in report.checks if not c.passed and not c.warning)
-        verdict = Panel(
-            f"[bold red]✖ {failed} CRITICAL CHECK(S) FAILED[/bold red]\n\n"
-            f"{route_line}"
-            "Review the table above for auth, root folder accessibility, cross-device mounts, or health errors.",
-            title="[bold red]Status: DEGRADED / UNHEALTHY[/bold red]",
-            border_style="red",
-        )
-
-    console.print(verdict)
-    console.print()
+    hardlinks_check = next((check for check in report.checks if check.name == "Hardlinks & Atomic Mount"), None)
+    render_arr_verdict(
+        console,
+        service_label="Sonarr",
+        connection=report.connection,
+        all_passed=report.all_passed,
+        checks=report.checks,
+        catalog_label="Series Catalog",
+        catalog_details=(
+            f"{cat.monitored_series:,}/{cat.total_series:,} monitored • {cat.episode_files:,} episodes "
+            f"({format_bytes(cat.size_on_disk_bytes)})"
+        ),
+        root_folders=", ".join(rf.path for rf in report.root_folders) or "none",
+        hardlinks_enabled=hardlinks_check is not None and hardlinks_check.passed,
+        download_clients=wiring.enabled_download_clients,
+        indexers=wiring.enabled_indexers,
+        jellyfin_enabled=wiring.jellyfin_connected and wiring.jellyfin_updates_library,
+        queue_total=q.total_records,
+        queue_warnings=q.warning_or_error_count,
+    )
 
 
 def _classify_sonarr_status(report: SonarrDeepReport) -> HealthStatus:

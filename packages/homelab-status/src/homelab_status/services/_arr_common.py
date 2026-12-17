@@ -9,9 +9,11 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import httpx
 from pydantic import TypeAdapter, ValidationError
+from rich.panel import Panel
 from rich.table import Table
 
-from homelab_status.models import HealthStatus, ServiceResult
+from homelab_status.common import format_route_line
+from homelab_status.models import HealthStatus, ServiceResult, TargetConnection
 
 _ARR_LIST_PAYLOAD = TypeAdapter(list[dict[str, Any]])
 _ARR_DICT_PAYLOAD = TypeAdapter(dict[str, Any])
@@ -121,6 +123,56 @@ def render_arr_checks_table(title: str, checks: list[ArrCheckItem], console: Any
         table.add_row(item.name, badge, item.details)
     console.print()
     console.print(table)
+    console.print()
+
+
+def render_arr_verdict(
+    console: Any,
+    *,
+    service_label: str,
+    connection: TargetConnection | None,
+    all_passed: bool,
+    checks: list[ArrCheckItem],
+    catalog_label: str,
+    catalog_details: str,
+    root_folders: str,
+    hardlinks_enabled: bool,
+    download_clients: list[str],
+    indexers: list[str],
+    jellyfin_enabled: bool,
+    queue_total: int,
+    queue_warnings: int,
+) -> None:
+    """Render a consistent detailed verdict panel for Sonarr and Radarr."""
+    route_line = format_route_line(connection)
+    label = service_label.upper()
+    if all_passed:
+        hardlinks = "enabled" if hardlinks_enabled else "disabled"
+        jellyfin = "enabled (updateLibrary)" if jellyfin_enabled else "inactive"
+        verdict = Panel(
+            f"[bold green]✔ ALL {label} STORAGE, HARDLINK & WIRING CHECKS PASSED[/bold green]\n\n"
+            f"{route_line}"
+            f"• [bold]{catalog_label}:[/bold] {catalog_details}\n"
+            f"• [bold]Root & Hardlinks:[/bold] [bold magenta]{root_folders}[/bold magenta] "
+            f"[dim](copyUsingHardlinks: [bold cyan]{hardlinks}[/bold cyan])[/dim]\n"
+            f"• [bold]Wiring:[/bold] Client=[bold cyan]{', '.join(download_clients) or 'none'}[/bold cyan] • "
+            f"Indexers=[bold cyan]{', '.join(indexers) or 'none'}[/bold cyan] • "
+            f"Jellyfin=[bold cyan]{jellyfin}[/bold cyan]\n"
+            f"• [bold]Queue:[/bold] [bold cyan]{queue_total}[/bold cyan] active "
+            f"[dim]({queue_warnings} warnings/errors)[/dim]",
+            title="[bold green]Status: HEALTHY & WIRED[/bold green]",
+            border_style="green",
+        )
+    else:
+        failed = sum(1 for check in checks if not check.passed and not check.warning)
+        verdict = Panel(
+            f"[bold red]✖ {failed} CRITICAL CHECK(S) FAILED[/bold red]\n\n"
+            f"{route_line}"
+            "Review the table above for auth, root folder accessibility, cross-device mounts, or health errors.",
+            title="[bold red]Status: DEGRADED / UNHEALTHY[/bold red]",
+            border_style="red",
+        )
+    console.print(verdict)
     console.print()
 
 
