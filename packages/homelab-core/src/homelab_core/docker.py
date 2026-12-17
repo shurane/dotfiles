@@ -201,13 +201,17 @@ def exec_container(
     container: Container,
     cmd: list[str] | str,
     check: bool = False,
+    user: str | int | None = None,
 ) -> tuple[int, str]:
     """Execute command inside a container, returning (exit_code, output_text).
 
     Decodes binary output gracefully. If check=True and exit_code != 0,
     raises HomelabError with container output.
     """
-    res = container.exec_run(cmd, stdout=True, stderr=True)
+    exec_kwargs = {"stdout": True, "stderr": True}
+    if user is not None:
+        exec_kwargs["user"] = user
+    res = container.exec_run(cmd, **exec_kwargs)
     out = (
         res.output.decode("utf-8", errors="replace")
         if isinstance(res.output, (bytes, bytearray))

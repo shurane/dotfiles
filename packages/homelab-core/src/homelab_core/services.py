@@ -46,6 +46,7 @@ class Service(StrEnum):
     RADARR = "radarr"
     SONARR = "sonarr"
     PROWLARR = "prowlarr"
+    BYPARR = "byparr"
     WITHINGS_SYNC = "withings-sync"
 
 
@@ -64,6 +65,7 @@ class ContainerName(StrEnum):
     RADARR = "homelab-radarr-1"
     SONARR = "homelab-sonarr-1"
     PROWLARR = "homelab-prowlarr-1"
+    BYPARR = "byparr"
     WITHINGS_SYNC = "homelab-withings-sync-1"
 
 
@@ -181,6 +183,14 @@ SERVICE_CATALOG: dict[Service, ServiceMetadata] = {
         subdomain="radarr",
         container_name=ContainerName.RADARR,
         health_path="/ping",
+    ),
+    Service.BYPARR: ServiceMetadata(
+        service=Service.BYPARR,
+        display_name="Byparr",
+        default_port=8191,
+        subdomain="byparr",
+        container_name=ContainerName.BYPARR,
+        health_path="/health",
     ),
     Service.PROWLARR: ServiceMetadata(
         service=Service.PROWLARR,
@@ -339,4 +349,3 @@ def make_jellyfin_auth_headers(
     if token:
         headers["X-Emby-Token"] = token
     return headers
-

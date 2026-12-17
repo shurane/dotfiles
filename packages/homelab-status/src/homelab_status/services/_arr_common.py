@@ -24,9 +24,12 @@ _ARR_LIST_ENDPOINTS = frozenset(
         "notification",
         "indexerstatus",
         "applications",
+        "movie",
+        "indexerproxy",
+        "tag",
     }
 )
-_ARR_DICT_ENDPOINTS = frozenset({"queue", "mediamanagement", "naming", "indexerstats"})
+_ARR_DICT_ENDPOINTS = frozenset({"queue", "mediamanagement", "naming", "indexerstats", "systemstatus"})
 
 if TYPE_CHECKING:
     from homelab_status.models import StatusContext

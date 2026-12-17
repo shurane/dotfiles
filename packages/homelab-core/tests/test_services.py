@@ -49,6 +49,12 @@ def test_service_catalog() -> None:
     assert meta_prowlarr.default_port == 9696
     assert meta_prowlarr.health_path == "/ping"
 
+    meta_byparr = get_service_meta(Service.BYPARR)
+    assert meta_byparr is not None
+    assert meta_byparr.default_port == 8191
+    assert meta_byparr.health_path == "/health"
+    assert meta_byparr.container_name == ContainerName.BYPARR
+
     assert get_service_meta("invalid-service") is None
 
 
@@ -160,5 +166,3 @@ def test_homelab_core_lazy_docker_exports() -> None:
     assert callable(homelab_core.get_docker_client)
     with pytest.raises(AttributeError):
         _ = homelab_core.nonexistent_attr
-
-

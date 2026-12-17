@@ -60,7 +60,6 @@ class ServiceResult:
         return self.status == HealthStatus.HEALTHY
 
 
-
 @dataclass
 class StatusContext:
     username: str
@@ -180,7 +179,6 @@ class StatusContext:
             branches=["[bold red]✖ Container not found or Docker unreachable[/bold red]"],
         )
 
-
     async def get_all_containers(self) -> dict[str, Container]:
         """Fetch all running containers in one single Docker API call and cache them."""
         if self._containers_cache is not None:
@@ -236,7 +234,9 @@ class StatusContext:
 
         return await anyio.to_thread.run_sync(_get)
 
-    async def exec_container(self, container_name: str, cmd: str | list[str]) -> tuple[int, str]:
+    async def exec_container(
+        self, container_name: str, cmd: str | list[str], *, user: str | int | None = None
+    ) -> tuple[int, str]:
         """Execute command in container."""
         if not self.docker_client:
             return (-1, "Docker client not available")
@@ -247,15 +247,13 @@ class StatusContext:
 
         def _sync_exec() -> tuple[int, str]:
             try:
-                return core_exec_container(c, cmd, check=False)
+                return core_exec_container(c, cmd, check=False, user=user)
             except Exception as exc:
                 return (-1, str(exc))
 
         return await anyio.to_thread.run_sync(_sync_exec)
 
-    async def get_container_logs(
-        self, container_name: str, tail: int | str = 25, *, since: int | None = None
-    ) -> str:
+    async def get_container_logs(self, container_name: str, tail: int | str = 25, *, since: int | None = None) -> str:
         """Fetch recent container logs."""
         if not self.docker_client:
             return ""

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import anyio
+import httpx
 from rich.panel import Panel
 from rich.table import Table
 
@@ -37,6 +40,8 @@ PROWLARR_ENDPOINTS: dict[str, str] = {
     "indexerstatus": "/api/v1/indexerstatus",
     "applications": "/api/v1/applications",
     "indexerstats": "/api/v1/indexerstats",
+    "indexerproxy": "/api/v1/indexerProxy",
+    "tag": "/api/v1/tag",
 }
 
 
@@ -88,6 +93,11 @@ class ProwlarrRawData:
     indexer_statuses: list[dict[str, Any]] = field(default_factory=list)
     applications: list[dict[str, Any]] = field(default_factory=list)
     indexer_stats: dict[str, Any] = field(default_factory=dict)
+    proxies: list[dict[str, Any]] = field(default_factory=list)
+    tags: list[dict[str, Any]] = field(default_factory=list)
+    byparr_state: str = "unknown"
+    byparr_fallback: str = "skipped"
+    byparr_eligible: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -167,6 +177,149 @@ def _populate_raw_from_payloads(raw: ProwlarrRawData, payloads: dict[str, Any]) 
     raw.indexer_statuses = list(payloads.get("indexerstatus") or [])
     raw.applications = list(payloads.get("applications") or [])
     raw.indexer_stats = dict(payloads.get("indexerstats") or {})
+    raw.proxies = list(payloads.get("indexerproxy") or [])
+    raw.tags = list(payloads.get("tag") or [])
+
+
+def _proxy_host(proxy: dict[str, Any]) -> str:
+    fields = proxy.get("fields") or []
+    for item in fields:
+        if isinstance(item, dict) and item.get("name") in {"host", "url"}:
+            return str(item.get("value") or "").rstrip("/")
+    return str(proxy.get("host") or "").rstrip("/")
+
+
+def _expected_byparr_url(ctx: StatusContext) -> str:
+    hostname = getattr(ctx.config, "hostname", None) if ctx.config else None
+    if not hostname:
+        return ""
+    return f"http://{hostname}:8191"
+
+
+def _validate_byparr_resource(ctx: StatusContext, raw: ProwlarrRawData) -> tuple[dict[str, Any] | None, str]:
+    matches = [p for p in raw.proxies if p.get("name") == "Byparr" and p.get("implementation") == "FlareSolverr"]
+    if len(matches) != 1:
+        return None, f"expected exactly one Byparr FlareSolverr proxy; found {len(matches)}"
+    proxy = matches[0]
+    if not proxy.get("id") or not proxy.get("configContract") or not isinstance(proxy.get("fields"), list):
+        return None, "Byparr proxy resource is incomplete (ID, contract, and fields are required)"
+    expected = _expected_byparr_url(ctx)
+    actual = _proxy_host(proxy)
+    try:
+        a, e = urlsplit(actual), urlsplit(expected)
+        valid = (
+            bool(expected)
+            and a.scheme == "http"
+            and a.hostname == e.hostname
+            and a.port == 8191
+            and not a.username
+            and not a.password
+            and a.path in {"", "/"}
+            and not a.query
+            and not a.fragment
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        return None, "Byparr proxy host does not match the trusted configured host and port"
+    tag_names = {item.get("id"): item.get("label") or item.get("name") for item in raw.tags if isinstance(item, dict)}
+    proxy_tag_ids = set(proxy.get("tags") or [])
+    if any(tag_id not in tag_names for tag_id in proxy_tag_ids):
+        return None, "Byparr proxy contains unknown tag IDs"
+    eligible = [
+        str(idx.get("name") or "Unknown")
+        for idx in raw.indexers
+        if idx.get("enable") is True and bool(set(idx.get("tags") or []) & proxy_tag_ids)
+    ]
+    raw.byparr_eligible = eligible
+    if not proxy_tag_ids or not eligible:
+        return proxy, "Byparr proxy has no enabled indexers sharing its tags"
+    return proxy, ""
+
+
+async def _run_byparr_proxy_test(ctx: StatusContext, raw: ProwlarrRawData) -> None:
+    """Run one native Prowlarr proxy test, then bounded health fallback on failure."""
+    proxy, problem = _validate_byparr_resource(ctx, raw)
+    if proxy is None:
+        raw.byparr_state = "failed: " + problem
+        return
+    if problem:
+        raw.byparr_state = "failed: " + problem
+    deadline = time.monotonic() + min(ctx.http_timeout, 70.0)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raw.byparr_state = "inconclusive: deadline exhausted"
+        return
+    try:
+        async with httpx.AsyncClient(
+            base_url=ctx.base_url("prowlarr"), timeout=remaining, follow_redirects=False
+        ) as client:
+            response = await client.post("/api/v1/indexerproxy/test", json=proxy, headers={"X-Api-Key": raw.api_key})
+        body = response.text.strip()
+        if response.status_code == 200 and body in {"", "{}"}:
+            raw.byparr_state = "passed"
+            return
+        raw.byparr_state = f"failed: HTTP {response.status_code} or unexpected response"
+    except httpx.TimeoutException:
+        raw.byparr_state = "inconclusive: deadline exhausted"
+        return
+    except httpx.HTTPError:
+        raw.byparr_state = "failed: native Prowlarr proxy request failed"
+
+    if raw.byparr_state.startswith("inconclusive") or ctx.no_docker:
+        raw.byparr_fallback = (
+            "skipped (deadline exhausted)" if raw.byparr_state.startswith("inconclusive") else "skipped (--no-docker)"
+        )
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raw.byparr_fallback = "skipped (deadline exhausted)"
+        return
+    url = _expected_byparr_url(ctx) + "/health"
+    try:
+        with anyio.fail_after(remaining):
+            code, output = await ctx.exec_container(
+                ContainerName.PROWLARR,
+                [
+                    "curl",
+                    "--silent",
+                    "--show-error",
+                    "--max-redirs",
+                    "0",
+                    "--max-time",
+                    f"{remaining:.2f}",
+                    "--write-out",
+                    "\\n%{http_code}",
+                    url,
+                ],
+            )
+    except TimeoutError:
+        raw.byparr_fallback = "undetermined (fallback exceeded shared deadline)"
+        return
+    if code in {-1, 126, 127} or "docker client not available" in output.lower() or "not found" in output.lower():
+        raw.byparr_fallback = "undetermined (Docker or curl unavailable)"
+        return
+    if code != 0:
+        raw.byparr_fallback = (
+            "undetermined (curl failed or timed out)"
+            if code == 28
+            else "Byparr unreachable from Prowlarr (curl connection failure)"
+        )
+        return
+    try:
+        body, _, status_code = output.rpartition("\n")
+        payload = json.loads(body)
+        if (
+            status_code.strip() == "200"
+            and isinstance(payload, dict)
+            and "byparr" in str(payload.get("msg", "")).lower()
+            and str(payload.get("version") or "").strip()
+        ):
+            raw.byparr_fallback = "Byparr /health reachable from Prowlarr"
+        else:
+            raw.byparr_fallback = "wrong service identity from Prowlarr container"
+    except ValueError, TypeError:
+        raw.byparr_fallback = "undetermined (malformed /health response)"
 
 
 async def _gather_prowlarr_raw_data(ctx: StatusContext) -> ProwlarrRawData:
@@ -189,6 +342,8 @@ async def _gather_prowlarr_raw_data(ctx: StatusContext) -> ProwlarrRawData:
             raw.version = res.version
             raw.api_errors = res.api_errors
             _populate_raw_from_payloads(raw, res.payloads)
+            if raw.auth_ok and not raw.api_errors:
+                await _run_byparr_proxy_test(ctx, raw)
         except Exception as exc:
             raw.auth_ok = False
             raw.auth_error = str(exc)
@@ -281,6 +436,11 @@ def evaluate_prowlarr_report(
     ]
     report.stats = _summarize_stats(raw.indexer_stats)
     report.health_errors, report.health_warnings = extract_health_alerts(raw.health_items)
+    byparr_data = {
+        "proxy_test": raw.byparr_state,
+        "fallback": raw.byparr_fallback,
+        "eligible_indexers": raw.byparr_eligible,
+    }
 
     badge, endpoint, _ = format_connection_badge(connection)
     snap = ArrContainerSnapshot(
@@ -304,11 +464,21 @@ def evaluate_prowlarr_report(
             ProwlarrCheckItem(name="WebUI Auth & API Key", passed=auth_ok, details=auth_details),
             ProwlarrCheckItem(name="Prowlarr Health Alerts", passed=h_ok, warning=h_warn, details=h_details),
             *_build_prowlarr_checks(report),
+            ProwlarrCheckItem(
+                name="Byparr Proxy & Native Test",
+                passed=raw.byparr_state == "passed" and bool(raw.byparr_eligible),
+                warning=False,
+                details=(
+                    f"{raw.byparr_state}; tag-eligible indexers: {', '.join(raw.byparr_eligible) or 'none'}; "
+                    f"fallback: {raw.byparr_fallback}. Native test uses Servarr ping; it does not query a tracker."
+                ),
+            ),
         ]
     )
 
     report.all_passed = all(c.passed for c in report.checks if not c.warning)
     report.raw_data = _build_prowlarr_raw_data_dict(report)
+    report.raw_data["byparr"] = byparr_data
     return report
 
 
@@ -379,11 +549,24 @@ def render_prowlarr_deep_report(report: ProwlarrDeepReport, console: Console) ->
 
 
 def _classify_prowlarr_status(report: ProwlarrDeepReport) -> HealthStatus:
-    if report.health_errors:
+    lifecycle = next((c for c in report.checks if c.name == "Container Lifecycle"), None)
+    auth = next((c for c in report.checks if c.name == "WebUI Auth & API Key"), None)
+    if (
+        report.health_errors
+        or (lifecycle is not None and not lifecycle.passed and not lifecycle.warning)
+        or (auth is not None and not auth.passed)
+    ):
         return HealthStatus.UNHEALTHY
     idx = report.indexers
     is_degraded = (
-        idx.enabled == 0 or not report.applications or idx.failing_count > 0 or bool(report.health_warnings)
+        idx.enabled == 0
+        or not report.applications
+        or idx.failing_count > 0
+        or bool(report.health_warnings)
+        or report.raw_data.get("byparr", {}).get("proxy_test") != "passed"
+        or not report.raw_data.get("byparr", {}).get("eligible_indexers")
+        or "unreachable" in str(report.raw_data.get("byparr", {}).get("fallback", ""))
+        or "wrong service identity" in str(report.raw_data.get("byparr", {}).get("fallback", ""))
     )
     return HealthStatus.DEGRADED if is_degraded else HealthStatus.HEALTHY
 
@@ -404,6 +587,14 @@ def _format_prowlarr_branches(report: ProwlarrDeepReport) -> tuple[list[str], st
         (
             f"🔎 Indexers: [bold cyan]{idx.enabled}[/bold cyan]/[bold cyan]{idx.total}[/bold cyan] "
             f"enabled ({styled_names})"
+        ),
+        (
+            "🛡 Byparr: "
+            + str(report.raw_data.get("byparr", {}).get("proxy_test", "unknown"))
+            + " • eligible: "
+            + ", ".join(report.raw_data.get("byparr", {}).get("eligible_indexers", []))
+            + " • "
+            + str(report.raw_data.get("byparr", {}).get("fallback", "fallback not run"))
         ),
         f"🔗 Apps: {apps_desc}",
         (
@@ -432,30 +623,18 @@ async def check_prowlarr(ctx: StatusContext) -> ServiceResult:
     """Standard service tree check for Prowlarr."""
     t0 = time.perf_counter()
     try:
-        res = await authenticate_and_fetch_arr(ctx, "prowlarr", "ProwlarrAuth", PROWLARR_ENDPOINTS)
+        raw = await _gather_prowlarr_raw_data(ctx)
         elapsed = (time.perf_counter() - t0) * 1000
-
-        if not res.auth_ok or not res.api_key:
-            msg = res.auth_error or "Missing apiKey"
-            return await build_arr_unhealthy_result(
-                ctx, PROWLARR_IDENTITY, elapsed, [f"[bold red]✖ {msg}[/bold red]"], (msg, msg)
-            )
-
-        if res.api_errors:
-            return await build_arr_unhealthy_result(
-                ctx,
-                PROWLARR_IDENTITY,
-                elapsed,
-                [f"[bold red]✖ {err}[/bold red]" for err in res.api_errors[:3]],
-                (f"API query failed: {res.api_errors[0]}", "; ".join(res.api_errors)),
-            )
-
-        version = res.version or (None if ctx.no_docker else await ctx.get_container_version(ContainerName.PROWLARR))
-        raw = ProwlarrRawData(username=ctx.username, no_docker=True, auth_ok=True, api_key=res.api_key, version=version)
-        _populate_raw_from_payloads(raw, res.payloads)
+        version = raw.version or (None if ctx.no_docker else await ctx.get_container_version(ContainerName.PROWLARR))
+        raw.version = version
         report = evaluate_prowlarr_report(raw, connection=ctx.connection)
 
         branches, summary = _format_prowlarr_branches(report)
+        auth_check = next((c for c in report.checks if c.name == "WebUI Auth & API Key"), None)
+        error = None
+        if auth_check is not None and not auth_check.passed:
+            summary = auth_check.details
+            error = auth_check.details
         return ServiceResult(
             service_id="prowlarr",
             name="Prowlarr",
@@ -466,6 +645,7 @@ async def check_prowlarr(ctx: StatusContext) -> ServiceResult:
             version=version,
             branches=branches,
             raw_data=report.raw_data,
+            error=error,
         )
     except Exception as exc:
         elapsed = (time.perf_counter() - t0) * 1000

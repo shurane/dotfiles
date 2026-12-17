@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from .arcane import check_arcane
 from .bookorbit import check_bookorbit
+from .byparr import check_byparr
 from .caddy import check_caddy
 from .glance import check_glance
 from .gluetun import check_gluetun
@@ -15,6 +16,7 @@ from .postgres import check_postgres
 from .prowlarr import check_prowlarr
 from .qbittorrent import check_qbittorrent
 from .qui import check_qui
+from .radarr import check_radarr
 from .retroarch import check_retroarch
 from .samba import check_samba
 from .sonarr import check_sonarr
@@ -39,6 +41,8 @@ CHECK_REGISTRY: dict[str, CheckFn] = {
     "withings-sync": check_withings_sync,
     "postgres": check_postgres,
     "sonarr": check_sonarr,
+    "radarr": check_radarr,
+    "byparr": check_byparr,
     "prowlarr": check_prowlarr,
 }
 
@@ -46,6 +50,7 @@ __all__ = [
     "CHECK_REGISTRY",
     "check_arcane",
     "check_bookorbit",
+    "check_byparr",
     "check_caddy",
     "check_glance",
     "check_gluetun",
@@ -54,6 +59,7 @@ __all__ = [
     "check_prowlarr",
     "check_qbittorrent",
     "check_qui",
+    "check_radarr",
     "check_retroarch",
     "check_samba",
     "check_sonarr",

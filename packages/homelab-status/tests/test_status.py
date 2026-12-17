@@ -48,6 +48,8 @@ def test_registry_contains_all_services() -> None:
         "postgres",
         "sonarr",
         "prowlarr",
+        "radarr",
+        "byparr",
     }
     assert set(CHECK_REGISTRY.keys()) == expected
 
@@ -165,9 +167,7 @@ def test_version_cache_is_replaced_without_temporary_files(monkeypatch: pytest.M
     assert list(cache_path.parent.iterdir()) == [cache_path]
 
 
-def test_version_cache_replace_failure_preserves_existing_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_version_cache_replace_failure_preserves_existing_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
     ctx = StatusContext(
         username="user",
@@ -347,10 +347,10 @@ def test_homelab_config_validation() -> None:
 
 
 def test_container_name_enum() -> None:
-    assert len(ContainerName) == 14
+    assert len(ContainerName) == 16
     for member in ContainerName:
-        assert member.value.startswith("homelab-")
-        assert member.value.endswith("-1")
+        assert member.value.startswith("homelab-") or member == ContainerName.BYPARR
+        assert member.value.endswith("-1") or member == ContainerName.BYPARR
         assert isinstance(member, str)
 
 

@@ -33,6 +33,8 @@ def _make_mock_context(
     ctx.http_timeout = 5.0
     ctx.connection = TargetConnection(host="server.lan", ip="192.168.1.10", route="lan", description="Direct LAN")
     ctx.base_url = MagicMock(side_effect=lambda svc: f"https://{svc}.example.com")
+    ctx.config = MagicMock()
+    ctx.config.hostname = "server.lan"
 
     c_mock = MagicMock()
     c_mock.status = container_status
@@ -94,8 +96,16 @@ def _sonarr_transport(
             ),
             "/api/v3/series": (
                 [
-                    {"title": "Show A", "monitored": True, "statistics": {"episodeFileCount": 12, "sizeOnDisk": 6 * 1024**3}},
-                    {"title": "Show B", "monitored": False, "statistics": {"episodeFileCount": 4, "sizeOnDisk": 2 * 1024**3}},
+                    {
+                        "title": "Show A",
+                        "monitored": True,
+                        "statistics": {"episodeFileCount": 12, "sizeOnDisk": 6 * 1024**3},
+                    },
+                    {
+                        "title": "Show B",
+                        "monitored": False,
+                        "statistics": {"episodeFileCount": 4, "sizeOnDisk": 2 * 1024**3},
+                    },
                 ]
                 if series is None
                 else series
@@ -178,7 +188,7 @@ def _prowlarr_transport(
             "/api/v1/health": [] if health is None else health,
             "/api/v1/indexer": (
                 [
-                    {"id": 1, "name": "Nyaa.si", "enable": True},
+                    {"id": 1, "name": "Nyaa.si", "enable": True, "tags": [1]},
                     {"id": 2, "name": "Backup", "enable": False},
                 ]
                 if indexers is None
@@ -195,7 +205,20 @@ def _prowlarr_transport(
                 if indexer_stats is None
                 else indexer_stats
             ),
+            "/api/v1/indexerProxy": [
+                {
+                    "id": 7,
+                    "name": "Byparr",
+                    "implementation": "FlareSolverr",
+                    "configContract": "FlareSolverrSettings",
+                    "fields": [{"name": "host", "value": "http://server.lan:8191"}],
+                    "tags": [1],
+                }
+            ],
+            "/api/v1/tag": [{"id": 1, "label": "byparr"}],
         }
+        if request.method == "POST" and path.lower() == "/api/v1/indexerproxy/test":
+            return httpx.Response(200, json={})
         if response_overrides is not None and path in response_overrides:
             return httpx.Response(200, json=response_overrides[path])
         if path in routes:
@@ -241,6 +264,7 @@ async def test_check_prowlarr_healthy() -> None:
     assert any("Nyaa.si" in b for b in res.branches)
     assert any("Sonarr" in b and "fullSync" in b for b in res.branches)
     assert any("42" in b and "7" in b for b in res.branches)
+    assert any("Byparr: passed" in b and "Nyaa.si" in b for b in res.branches)
 
 
 @pytest.mark.anyio

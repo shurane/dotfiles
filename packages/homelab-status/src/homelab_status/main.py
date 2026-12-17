@@ -23,9 +23,11 @@ from rich.text import Text
 from rich.tree import Tree
 from whenever import SYSTEM_TZ, Instant, ZonedDateTime
 
+from homelab_status.commands.byparr import byparr_command
 from homelab_status.commands.jellyfin import jellyfin_command
 from homelab_status.commands.prowlarr import prowlarr_command
 from homelab_status.commands.qbittorrent import qbittorrent_command
+from homelab_status.commands.radarr import radarr_command
 from homelab_status.commands.samba import samba_command
 from homelab_status.commands.sonarr import sonarr_command
 from homelab_status.commands.vpn import vpn_command
@@ -394,6 +396,9 @@ app.command(
     "prowlarr",
     help="Deep inspection of Prowlarr container, indexers, backoff status, connected apps, and query stats.",
 )(prowlarr_command)
+
+app.command("radarr", help="Inspect Radarr movie library, storage, wiring, and naming.")(radarr_command)
+app.command("byparr", help="Check Byparr container and direct /health endpoint.")(byparr_command)
 
 
 if __name__ == "__main__":

@@ -115,6 +115,9 @@ def test_exec_container() -> None:
     assert code == 0
     assert out == "hello world\n"
 
+    exec_container(mock_container, ["id"], user="1000:1000")
+    assert mock_container.exec_run.call_args.kwargs["user"] == "1000:1000"
+
     # Failed without check
     mock_res.exit_code = 1
     mock_res.output = b"command error"
@@ -164,4 +167,3 @@ def test_compose_stop_stops_running_container() -> None:
 
     mock_container.reload.assert_called_once()
     mock_container.stop.assert_called_once()
-
