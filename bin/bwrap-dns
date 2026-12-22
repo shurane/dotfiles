@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+
+resolver_file=$HOME/.local/share/bwrap-dns/resolv.conf
+mkdir -p $(dirname $resolver_file)
+
+if [[ ! -f $resolver_file || ${1:-} == --reset-resolver ]]; then
+  [[ ${1:-} != --reset-resolver ]] || shift
+  cat > $resolver_file <<EOF
+nameserver 1.1.1.1
+# nameserver 8.8.8.8 # Google DNS
+# nameserver 9.9.9.9 # Quad9 DNS
+EOF
+fi
+
+bwrap \
+  --ro-bind / / \
+  --bind $HOME/.codex $HOME/.codex \
+  --bind $PWD $PWD \
+  --ro-bind $resolver_file /mnt/wsl/resolv.conf \
+  "$@"
