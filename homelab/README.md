@@ -17,7 +17,7 @@ Compose is run from this directory:
 
 ```bash
 docker compose pull
-docker compose up -d --remove-orphans
+docker compose up -d --build --remove-orphans
 ```
 
 ### 3. Auth Bootstrap
