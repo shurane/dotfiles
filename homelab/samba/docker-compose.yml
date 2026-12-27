@@ -1,10 +1,6 @@
 services:
   samba:
-    image: homelab-samba:4.23.15-r0
-    build:
-      context: .
-      args:
-        SAMBA_VERSION: 4.23.15-r0
+    image: ghcr.io/servercontainers/samba:latest
     restart: unless-stopped
     network_mode: host
     # Host systemd-resolved should set LLMNR=no so wsdd2 can bind port 5355 cleanly.
