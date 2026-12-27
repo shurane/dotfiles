@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import re
-import tempfile
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -74,7 +72,6 @@ class StatusContext:
     env: Mapping[Any, Any] = field(default_factory=dict)
     _disk_usage: list[dict[str, Any]] | None = field(default=None, init=False)
     _containers_cache: dict[str, Container] | None = field(default=None, init=False)
-    _version_cache: dict[str, str] | None = field(default=None, init=False)
 
     @classmethod
     def build(
@@ -102,45 +99,6 @@ class StatusContext:
             no_docker=no_docker,
             connection=conn,
         )
-
-    def _get_version_cache(self) -> dict[str, str]:
-        if self._version_cache is not None:
-            return self._version_cache
-        cache_file = Path.home() / ".cache" / "homelab" / "image_versions.json"
-        if cache_file.exists():
-            try:
-                self._version_cache = json.loads(cache_file.read_text(encoding="utf-8"))
-            except Exception:
-                self._version_cache = {}
-        else:
-            self._version_cache = {}
-        return self._version_cache
-
-    def _save_version_cache(self, image_id: str, version: str) -> None:
-        cache = self._get_version_cache()
-        cache[image_id] = version
-        cache_file = Path.home() / ".cache" / "homelab" / "image_versions.json"
-        temp_path: Path | None = None
-        try:
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=cache_file.parent,
-                prefix=f".{cache_file.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as temp_file:
-                temp_path = Path(temp_file.name)
-                json.dump(cache, temp_file, indent=2)
-                temp_file.write("\n")
-            temp_path.replace(cache_file)
-        except OSError:
-            pass
-        finally:
-            if temp_path is not None:
-                with contextlib.suppress(OSError):
-                    temp_path.unlink()
 
     @property
     def disk_usage(self) -> list[dict[str, Any]] | None:
@@ -275,28 +233,32 @@ class StatusContext:
         return await anyio.to_thread.run_sync(_get_logs)
 
     async def get_container_version(self, container_name: str) -> str | None:
-        """Extract software version from container labels, environment variables, or exec."""
+        """Extract the current software version from container metadata or exec."""
         if not self.docker_client:
             return None
 
-        cont = await self.get_container(container_name)
+        cont = await self.get_container(container_name, full=True)
         if not cont:
             return None
 
         attrs = cont.attrs or {}
-        img_id = str(attrs.get("Image", ""))
-        vcache = self._get_version_cache()
-        if img_id and img_id in vcache:
-            return vcache[img_id]
-
         labels = cont.labels or {}
         for k in ("org.opencontainers.image.version", "version", "image.version"):
             if (v := labels.get(k)) and v != "nightly":
+                if v == "latest" and "gluetun" in (cont.name or container_name).lower():
+                    revision = labels.get("org.opencontainers.image.revision")
+                    created = labels.get("org.opencontainers.image.created")
+                    if revision:
+                        build_date = (
+                            created[:10]
+                            if created and re.match(r"^\d{4}-\d{2}-\d{2}", created)
+                            else None
+                        )
+                        identity = f"latest · {revision[:7]}"
+                        return f"{identity} · built {build_date}" if build_date else identity
+                    return "latest"
                 m = re.match(r"^(\d+\.\d+(\.\d+)?)", v)
-                ver = f"v{m.group(1)}" if m else (v if v.startswith("v") else f"v{v}")
-                if img_id:
-                    self._save_version_cache(img_id, ver)
-                return ver
+                return f"v{m.group(1)}" if m else (v if v.startswith("v") or v == "latest" else f"v{v}")
 
         config = attrs.get("Config") or {}
         if "Env" not in config:
@@ -309,10 +271,7 @@ class StatusContext:
         for k in ("APP_VERSION", "PG_VERSION", "CADDY_VERSION", "VERSION"):
             if v := env.get(k):
                 m = re.match(r"^(\d+\.\d+(\.\d+)?)", v)
-                ver = f"v{m.group(1)}" if m else (v if v.startswith("v") else f"v{v}")
-                if img_id:
-                    self._save_version_cache(img_id, ver)
-                return ver
+                return f"v{m.group(1)}" if m else (v if v.startswith("v") else f"v{v}")
 
         name = cont.name or container_name
         if "samba" in name:
@@ -320,19 +279,13 @@ class StatusContext:
             if code == 0:
                 m = re.search(r"(\d+\.\d+(\.\d+)?)", out)
                 if m:
-                    ver = f"v{m.group(1)}"
-                    if img_id:
-                        self._save_version_cache(img_id, ver)
-                    return ver
+                    return f"v{m.group(1)}"
         elif "glance" in name:
             code, out = await self.exec_container(container_name, "/app/glance --version")
             if code == 0:
                 m = re.search(r"v?(\d+\.\d+(\.\d+)?)", out)
                 if m:
-                    ver = f"v{m.group(1)}"
-                    if img_id:
-                        self._save_version_cache(img_id, ver)
-                    return ver
+                    return f"v{m.group(1)}"
 
         return None
 
